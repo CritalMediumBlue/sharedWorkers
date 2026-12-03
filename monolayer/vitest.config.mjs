@@ -1,13 +1,9 @@
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
-  test: {
-    coverage: {
-      enabled: true,
-      reporter: ['html', 'text'],
-      provider: 'v8', // use built-in v8 provider instead of c8
-      reportOnFailure: true, // Generate coverage report even when tests fail
+    test: {
+        include: ['src/**/*.test.js', 'tests/**/*.test.js'],
+        coverage: { enabled: false, provider: 'v8', reporter: ['text'] },
+        testTimeout: 20000,
     },
-    timeout: 20000,
-  },
 });

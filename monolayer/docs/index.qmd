@@ -1,0 +1,79 @@
+---
+title: "monolayer"
+subtitle: "Signalling circuits in a growing bacterial monolayer, as a literate program"
+---
+
+`monolayer` simulates how cells in a growing bacterial colony talk to each other through molecules
+they secrete. It answers one kind of question: *given how the cells move and divide, and given a
+signalling circuit inside every cell, what does each cell end up expressing?*
+
+The two halves of that question come from different places:
+
+- **How the cells move and divide** is not simulated here. It is read, frame by frame, from a
+  trajectory file written by a mechanical simulation of the colony, such as
+  [Rapier-for-bacteria](https://github.com/CritalMediumBlue/Rapier-for-bacteria). The cells grow,
+  push each other, divide and leave the chamber there; here they are replayed.
+- **The signalling circuit** is a short JavaScript file that you write: the species inside a cell
+  and their rate equations, the species outside it, and how fast those diffuse, are taken up and
+  decay. The engine knows nothing about any particular circuit. Two examples are included.
+
+Between the two, the engine does the chemistry: it integrates the circuit inside every cell,
+couples each cell to a diffusion grid, solves the diffusion of every extracellular species, and
+records what every cell expressed in every frame.
+
+```{mermaid}
+flowchart LR
+  T["trajectory file<br/>(cells per frame)"] --> E
+  C["circuit file<br/>(your equations)"] --> E
+  E["engine<br/>reactions in every cell<br/>+ diffusion on a grid"] --> B["batch runner<br/>frames on disk"]
+  E --> W["browser<br/>live 3D view"]
+```
+
+## Quick start
+
+```bash
+cd monolayer
+npm install
+npm test                                  # the engine's tests, ~15 s
+npm run batch -- runs/demo.json           # three runs of an example circuit
+npm run dev                               # the browser interface
+```
+
+`runs/demo.json` runs the [secrete-and-sense example](circuits.qmd#secrete-and-sense) on the
+[demo trajectories](engine-trajectories.qmd) from frame 1 to the last, sweeping one parameter over three
+values; the frames appear in `batch-output/demo/`. In the browser, the **Examples** panel loads
+the same circuit and data with one click; *Your own files* loads any circuit and trajectory file.
+
+## How to read this
+
+Every line of code in this folder is written in these pages, next to the reason it is there. The
+code files are generated from the pages ([How this site is built](building.qmd)); to change the
+program, change the page.
+
+| Part | What it covers |
+|---|---|
+| [Writing a circuit](circuits.qmd) | the circuit file: what you write, what the engine expects, the two examples |
+| [The engine](engine-overview.qmd) | reading trajectories, the model state, one signalling step, the reactions inside a cell |
+| [Running simulations](batch.qmd) | the headless batch runner, and the browser interface with its worker, controller and views |
+| [Checking the code](tests.qmd) | unit tests, contract tests of the diffusion solver, regression baselines, and how the site is built |
+
+If you only want to *use* the simulator, read [Writing a circuit](circuits.qmd) and
+[The batch runner](batch.qmd). If you want to change it, read [Engine overview](engine-overview.qmd)
+next: the engine is about a thousand lines, and every one of them is on the following five pages.
+
+## What the engine assumes
+
+A short list, because each item is a modelling decision you inherit:
+
+- **Cells are points.** Each cell exchanges molecules with the single grid node nearest its centre
+  ([The signalling step](engine-signalling.qmd#from-a-cell-centroid-to-a-grid-node)).
+- **Division copies.** A daughter cell starts with its mother's concentrations; dilution by growth
+  is whatever the circuit's equations say ([Reactions inside a cell](engine-intracellular.qmd)).
+- **Time comes from division.** A trajectory frame has no duration of its own. The engine gives it
+  one by requiring that cells divide once per `DOUBLING_TIME_MINUTES`
+  ([Reading the cell trajectories](engine-trajectories.qmd#the-mean-cell-lifetime)).
+- **The chamber is closed.** No molecule leaves the grid through its edges; signal disappears only by
+  uptake into cells and by decay.
+- **The only randomness is in the circuit.** The engine draws no random numbers itself. A circuit may
+  call `Math.random()` for initial values, and that generator is seeded, so a run is reproducible
+  from its seed ([Model state](engine-state.qmd#a-seeded-random-number-generator)).

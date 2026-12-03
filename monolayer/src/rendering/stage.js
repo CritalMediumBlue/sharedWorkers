@@ -1,18 +1,3 @@
-/**
- * stage.js — Sets up the Three.js scene, camera, renderer, and orbit controls.
- * Manages the lifecycle of these components including creation, configuration, and disposal.
- */
-
-/**
- * Sets up a complete Three.js stage with scene, camera, and renderer
- * @param {Object} SCENE - Configuration object containing scene settings
- * @param {Object} THREE - Three.js library instance
- * @param {Function} OrbitControls - Three.js OrbitControls class constructor
- * @param {Object} stage - The stage object to update or clear
- * @param {Object} [mesh] - Optional mesh to clear when resetting
- * @param {Array} [capsules] - Optional array of capsule objects to clear when resetting
- * @returns {Object} Updated stage object { scene, camera, renderer }
- */
 export function setupStage(SCENE, THREE, OrbitControls, stage, mesh, capsules) {
     if (stage && Object.keys(stage).length > 0) {
         clearStage(stage, mesh, capsules);
@@ -28,14 +13,6 @@ export function setupStage(SCENE, THREE, OrbitControls, stage, mesh, capsules) {
     return stage;
 }
 
-/**
- * Render on demand: returns a function that schedules `renderFrame` for the next
- * animation frame. Calling it several times before that frame schedules it once,
- * so a burst of changes (new data, camera input, settings) costs one frame.
- *
- * @param {() => void} renderFrame - Updates what changed and draws the scene once
- * @returns {() => void} requestRender
- */
 export function createRenderScheduler(renderFrame) {
     let scheduled = false;
     const run = () => {
@@ -50,9 +27,7 @@ export function createRenderScheduler(renderFrame) {
     };
 }
 
-// ─── Renderer ───────────────────────────────────────────────────────────────
-
-function createRenderer(THREE, ratio = 1) { //ratio 
+function createRenderer(THREE, ratio = 1) {
     const renderer = new THREE.WebGLRenderer({
         antialias: true,
         preserveDrawingBuffer: true,
@@ -68,8 +43,6 @@ function createRenderer(THREE, ratio = 1) { //ratio
 
     return renderer;
 }
-
-// ─── Camera + Controls ──────────────────────────────────────────────────────
 
 function createCamera(SCENE, THREE, OrbitControlsClass, domElement) {
     const camera = new THREE.PerspectiveCamera(
@@ -115,14 +88,11 @@ function createControls(camera, domElement, SCENE, OrbitControlsClass) {
     return controls;
 }
 
-// ─── Cleanup ────────────────────────────────────────────────────────────────
-
 function clearStage(stage, mesh, capsules) {
     if (mesh) {
         stage.scene.remove(mesh);
         mesh.geometry.dispose();
         mesh.material.dispose();
-        mesh = null;
     }
 
     if (capsules) {
@@ -131,7 +101,6 @@ function clearStage(stage, mesh, capsules) {
             capsule.geometry.dispose();
             capsule.material.dispose();
         });
-        capsules = [];
     }
 
     if (stage.renderer?.domElement?.parentNode) {

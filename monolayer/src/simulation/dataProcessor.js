@@ -1,100 +1,61 @@
-
 import { CONFIG } from '../config.js';
 
-export function processFileData(fileContent, fallbackTitle = 'Unknown Title') {
-    let bacteriaTimeSeries = [];
+const FALLBACK_LIFETIME_FRAMES = 45;
+
+export function processFileData(fileContent, fallbackTitle = 'Unknown Title', { yOffset = CONFIG.DATA.Y_OFFSET } = {}) {
+    const data = JSON.parse(fileContent);
+    const bacteriaTimeSeries = [];
     let bacteriaLineage;
 
-   
-    const data = JSON.parse(fileContent);
-    const fileTitle = fallbackTitle || "Unknown Title";
-
-    // Process  data object
-    Object.entries(data).forEach(([timeStep, bacteria]) => {
-        if (timeStep === "lineage" ) {
-            bacteriaLineage = bacteria;
-            return; // Skip the first entry
-            }
-
-        const bacteriaInTimeSlice= bacteria.map(bacterium => (
-            { 
-            id: bacterium.id,
-            y: Math.round((bacterium.y - CONFIG.DATA.Y_OFFSET)*10)/10,
-            x: Math.round(bacterium.x*10)/10,
-            angle: Math.round(bacterium.an*50)/50,
-            longAxis: Math.round(bacterium.le),
+    for (const [key, cells] of Object.entries(data)) {
+        if (key === 'lineage') {
+            bacteriaLineage = cells;
+            continue;
         }
-    ));  
+        bacteriaTimeSeries.push(cells.map((cell) => Object.seal({
+            id: cell.id,
+            y: Math.round((cell.y - yOffset) * 10) / 10,
+            x: Math.round(cell.x * 10) / 10,
+            angle: Math.round(cell.an * 50) / 50,
+            longAxis: Math.round(cell.le),
+        })));
+    }
+    if (!bacteriaLineage) throw new Error('The trajectory file has no "lineage" entry.');
 
-        for (const bacterium of bacteriaInTimeSlice) {
-            Object.seal(bacterium);
-            Object.preventExtensions(bacterium);
-        }
-
-        bacteriaTimeSeries.push(bacteriaInTimeSlice);
-    });
-
-    const averageLifetime = analyzeBacteriaLineage(bacteriaTimeSeries, bacteriaLineage);
-
-
-    return {bacteriaTimeSeries,averageLifetime,bacteriaLineage,fileTitle};
+    const averageLifetime = meanLifetime(bacteriaTimeSeries, bacteriaLineage);
+    return { bacteriaTimeSeries, averageLifetime, bacteriaLineage, fileTitle: fallbackTitle || 'Unknown Title' };
 }
 
-
-function analyzeBacteriaLineage(bacteriaTimeSeries, bacteriaLineage) {
-    
-    const AllIDs = new Set();
-    const AllParents = new Set();
-    for (const bacteriaInTimeSlice of bacteriaTimeSeries) {
-        for (const bacterium of bacteriaInTimeSlice) {
-          AllIDs.add(bacterium.id);
-          const parent = bacteriaLineage[bacterium.id]
-          AllParents.add(parent)
-        }
-      }
-    if (AllIDs.size != Object.keys(bacteriaLineage).length){
-        console.warn("The number of unique IDs is not the same as in the lineage")
-    }
- 
-
-    const bacteriaWithParentsandChildren = new Set();
-    for (const bacteriaInTimeSlice of bacteriaTimeSeries) {
-        for (const bacterium of bacteriaInTimeSlice) {
-            const parent = bacteriaLineage[bacterium.id]
-            
-            if (parent !== 0 && AllParents.has(bacterium.id)) {
-                bacteriaWithParentsandChildren.add(bacterium.id);
-            }
+function meanLifetime(bacteriaTimeSeries, bacteriaLineage) {
+    const ids = new Set();
+    const mothers = new Set();
+    for (const frame of bacteriaTimeSeries) {
+        for (const { id } of frame) {
+            ids.add(id);
+            mothers.add(bacteriaLineage[id]);
         }
     }
-    const lifetimes = new Map();
-    for (let timeIndex = 0; timeIndex < bacteriaTimeSeries.length; timeIndex++) {
-        for (const bacterium of bacteriaTimeSeries[timeIndex]) {
-            if (bacteriaWithParentsandChildren.has(bacterium.id)) {
-                if (!lifetimes.has(bacterium.id)) {
-                    lifetimes.set(bacterium.id, [timeIndex, timeIndex]);
-                } else {
-                    lifetimes.get(bacterium.id)[1] = timeIndex;
-                }
-            }
-        }
+    if (ids.size !== Object.keys(bacteriaLineage).length) {
+        console.warn('The number of distinct cell ids in the frames differs from the number of lineage entries.');
     }
 
-    // Calculate average lifetime
-    let sum = 0;
-    let count = 0;
-    lifetimes.forEach((value) => {
-        // a cell present from frame first to frame last (inclusive) lives
-        // last - first + 1 frames between its birth and its division
-        sum += value[1] - value[0] + 1;
-        count++;
+    const firstAndLast = new Map();
+    bacteriaTimeSeries.forEach((frame, f) => {
+        for (const { id } of frame) {
+            if (bacteriaLineage[id] === 0 || !mothers.has(id)) continue;
+            const span = firstAndLast.get(id);
+            if (span) span[1] = f;
+            else firstAndLast.set(id, [f, f]);
+        }
     });
-    const averageLifetime = sum / count ;
 
-    if (averageLifetime < 1 || isNaN(averageLifetime)) {
-        console.warn("Average lifetime is less than 1 time step, which may indicate an issue with the data or lineage mapping. defaulting to 1 time step.")
-        return 45;
+    let sum = 0;
+    for (const [first, last] of firstAndLast.values()) sum += last - first + 1;
+    const average = sum / firstAndLast.size;
+
+    if (!(average >= 1)) {
+        console.warn(`No complete cell lifetime could be measured in the trajectory file; assuming ${FALLBACK_LIFETIME_FRAMES} frames per generation.`);
+        return FALLBACK_LIFETIME_FRAMES;
     }
-
-    return averageLifetime
+    return average;
 }

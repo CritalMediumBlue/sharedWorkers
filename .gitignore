@@ -1,7 +1,8 @@
 node_modules/
 dist/
-dependency-graph.svg
+.env
+.aider*
+
+# Trajectory files are large: keep them outside the repository, or here untracked
 HighRes.json
 LowRes.json
-.aider*
-.env

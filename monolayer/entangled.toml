@@ -1,0 +1,49 @@
+version = "2.4"
+watch_list = ["docs/**/*.qmd"]
+annotation = "naked"
+hooks = ["~shebang"]
+
+[[languages]]
+name = "JavaScript"
+identifiers = ["javascript", "js"]
+comment = { open = "//" }
+
+[[languages]]
+name = "Bash"
+identifiers = ["bash", "sh"]
+comment = { open = "#" }
+
+[[languages]]
+name = "YAML"
+identifiers = ["yaml", "yml"]
+comment = { open = "#" }
+
+[[languages]]
+name = "HTML"
+identifiers = ["html"]
+comment = { open = "<!--", close = "-->" }
+
+[[languages]]
+name = "CSS"
+identifiers = ["css"]
+comment = { open = "/*", close = "*/" }
+
+[[languages]]
+name = "Mermaid"
+identifiers = ["mermaid"]
+comment = { open = "%%" }
+
+[[languages]]
+name = "Lua"
+identifiers = ["lua"]
+comment = { open = "--" }
+
+[[languages]]
+name = "SCSS"
+identifiers = ["scss"]
+comment = { open = "//" }
+
+[[languages]]
+name = "JSON"
+identifiers = ["json"]
+comment = { open = "//" }

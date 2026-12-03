@@ -1,27 +1,5 @@
-/**
- * trajectories.js — Compact storage of precomputed trajectories.
- *
- * processFileData() (dataProcessor.js) returns every cell of every frame as a
- * separate JavaScript object: for LowRes.json about 4.6 million objects and
- * ≈0.6 GB of memory (≈1.5 GB while parsing). In Chrome, all simulations of a
- * tab share one ≈4 GB JavaScript heap, so a few such copies freeze the tab.
- *
- * Here the same data is packed into flat typed arrays (≈36 bytes per cell,
- * ≈0.17 GB for LowRes.json): the controller page parses a file once and sends
- * the packed arrays to every simulation; the batch runner shares them between
- * its threads. frameCells() rebuilds the cells of one frame on demand.
- */
-
 const plainArray = (Type, length) => new Type(length);
 
-/**
- * Pack the output of processFileData() into flat typed arrays.
- *
- * @param {{ bacteriaTimeSeries: object[][], bacteriaLineage: object, averageLifetime: number, fileTitle: string }} processed
- * @param {{ start?: number, end?: number, allocate?: (Type: Function, length: number) => ArrayLike<number> }} [options]
- *   frames [start, end) are packed; `allocate` creates the arrays (e.g. backed by SharedArrayBuffer)
- * @returns {object} packed trajectories (see frameCells / frameCount)
- */
 export function packTrajectories(processed, { start = 0, end, allocate = plainArray } = {}) {
     const series = processed.bacteriaTimeSeries;
     const last = Math.min(end ?? series.length, series.length);
@@ -49,7 +27,6 @@ export function packTrajectories(processed, { start = 0, end, allocate = plainAr
         });
     }
 
-    // Lineage id → parent as an array indexed by id (-1: unknown)
     const lineageEntries = Object.entries(processed.bacteriaLineage);
     const maxId = lineageEntries.reduce((m, [id]) => Math.max(m, Number(id)), 0);
     const lineage = allocate(Int32Array, maxId + 1);
@@ -64,13 +41,8 @@ export function packTrajectories(processed, { start = 0, end, allocate = plainAr
     };
 }
 
-/** Number of packed frames. */
 export const frameCount = (trajectories) => trajectories.offsets.length - 1;
 
-/**
- * The cells of packed frame f (counted from the first packed frame), in the
- * format of dataProcessor.js: { id, x, y, angle, longAxis }.
- */
 export function frameCells(trajectories, f) {
     const { offsets, ids, xs, ys, angles, longAxes } = trajectories;
     const cells = [];

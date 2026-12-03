@@ -1,0 +1,443 @@
+---
+title: "Model state"
+subtitle: "`src/simulation/equations.js`, `src/simulation/intracellular/cytoplasmState.js`, `src/simulation/stateManager.js`"
+---
+
+Three small modules hold everything that [the signalling step](engine-signalling.qmd) and
+[the reactions](engine-intracellular.qmd) work on:
+
+- `equations.js` turns the text of a [circuit file](circuits.qmd) into the `vars` and `params`
+  objects, checks that they have the shape the engine needs, and gives the file a **seeded** random
+  number generator, so that a run is reproducible from its seed;
+- `cytoplasmState.js` holds the model: species, equations, transport rates, parameters, the
+  concentration of every species in every cell, the extracellular grids and the lineage;
+- `stateManager.js` holds the playback state of a run and reads the doubling time, which sets the
+  duration of a frame.
+
+## Loading a circuit
+
+``` {.javascript file=src/simulation/equations.js}
+<<eq-mulberry32>>
+
+<<eq-random-seed>>
+
+<<eq-seeded-math>>
+
+<<eq-settings>>
+
+<<eq-validate-species>>
+
+<<eq-validate-circuit>>
+
+<<eq-evaluate>>
+```
+
+### A seeded random number generator
+
+The engine draws no random numbers. A circuit may: the secrete-and-sense example decides which
+cells are producers with `Math.random()`. To make a run reproducible without editing any circuit,
+the file is evaluated with a replacement `Math` object whose `random` is seeded.
+
+The generator is *mulberry32*, a small, fast 32-bit generator returning numbers in $[0, 1)$. Its
+quality is far beyond what drawing a few thousand initial values per run requires.
+
+``` {.javascript #eq-mulberry32}
+const mulberry32 = (seed) => {
+    let state = seed >>> 0;
+    return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = state;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+};
+```
+
+A fresh random 32-bit seed, for new simulations in the browser and for batch configurations that
+ask for random seeds:
+
+``` {.javascript #eq-random-seed}
+export const randomSeed = () => Math.floor(Math.random() * 4294967296);
+```
+
+`createSeededMath` copies every property of the real `Math` and replaces `random`. The same object is
+handed to the circuit file once, when it is evaluated. The file calls `Math.random()` only later,
+when the initial value of a cell is computed, so `reseed(seed)` can restart the sequence just
+before a simulation is (re)initialised, and the same seed then reproduces the same draws.
+
+``` {.javascript #eq-seeded-math}
+export function createSeededMath(seed = randomSeed()) {
+    let random = mulberry32(seed);
+    const math = Object.create(null);
+    for (const name of Object.getOwnPropertyNames(Math)) math[name] = Math[name];
+    math.random = () => random();
+    return {
+        math,
+        reseed: (newSeed) => { random = mulberry32(newSeed); },
+    };
+}
+```
+
+### Checking a circuit
+
+A circuit is code written by someone other than the engine's author, so the engine checks it at
+the door instead of failing in the middle of a run with `undefined is not a function`. The check
+collects every problem before it reports, so that one message lists them all.
+
+The [engine settings](circuits.qmd#engine-settings) are named here once. The four required ones
+must be positive numbers; `DIFFUSION_STEADY_TOLERANCE` is optional, which the batch runner needs to
+know when it accepts an override for a parameter the circuit does not define.
+
+``` {.javascript #eq-settings}
+export const ENGINE_SETTINGS = ['TIME_SCALE_SECONDS', 'ODE_TIME_STEP', 'ADI_TIME_STEP', 'DOUBLING_TIME_MINUTES'];
+export const OPTIONAL_ENGINE_SETTINGS = ['DIFFUSION_STEADY_TOLERANCE'];
+
+const isFunction = (f) => typeof f === 'function';
+```
+
+The species check is the part the engine itself depends on, so [`setModel`](#setting-a-model) runs
+it too: both compartments exist, every intracellular species has `val` and `eq`, every extracellular
+species has `val`, `eq`, `diffusion` and `uptake`, and a `decay`, if given, is a function.
+
+``` {.javascript #eq-validate-species}
+export function validateSpecies(vars) {
+    const problems = [];
+    for (const compartment of ['int', 'ext']) {
+        if (!vars?.[compartment] || typeof vars[compartment] !== 'object') {
+            problems.push(`vars.${compartment} must be an object of species`);
+        }
+    }
+    if (problems.length === 0) {
+        for (const [name, species] of Object.entries(vars.int)) {
+            for (const field of ['val', 'eq']) {
+                if (!isFunction(species?.[field])) problems.push(`vars.int.${name}.${field} must be a function`);
+            }
+        }
+        for (const [name, species] of Object.entries(vars.ext)) {
+            for (const field of ['val', 'eq', 'diffusion', 'uptake']) {
+                if (!isFunction(species?.[field])) problems.push(`vars.ext.${name}.${field} must be a function`);
+            }
+            if (species?.decay !== undefined && !isFunction(species.decay)) {
+                problems.push(`vars.ext.${name}.decay must be a function when given`);
+            }
+        }
+    }
+    if (problems.length) throw new Error(`Invalid circuit:\n  ${problems.join('\n  ')}`);
+}
+```
+
+The full check adds the parameters: every one must be a finite number, because the browser gives
+each a slider and the batch runner can sweep it, and the four engine settings must be positive.
+
+``` {.javascript #eq-validate-circuit}
+export function validateCircuit(vars, params) {
+    validateSpecies(vars);
+    const problems = [];
+    for (const [name, value] of Object.entries(params)) {
+        if (!Number.isFinite(value)) problems.push(`params.${name} must be a finite number (got ${JSON.stringify(value)})`);
+    }
+    for (const name of ENGINE_SETTINGS) {
+        if (!(params[name] > 0)) problems.push(`params.${name} must be a positive number (got ${params[name]})`);
+    }
+    if (problems.length) throw new Error(`Invalid circuit:\n  ${problems.join('\n  ')}`);
+}
+```
+
+### Evaluating a circuit file
+
+A circuit file is a script that assigns `window.vars` and `window.params`, so that the same file
+would also run in a plain browser page. It is evaluated as the body of a function whose parameters
+are named `window` and `Math`: inside the file, `window` is a fresh empty object and `Math` the
+seeded replacement. The result is checked before it is returned.
+
+``` {.javascript #eq-evaluate}
+export function evaluateEquations(text, math) {
+    const _window = {};
+    new Function('window', 'Math', text)(_window, math);
+    if (!_window.vars || !_window.params) {
+        throw new Error('The circuit file must define window.vars and window.params.');
+    }
+    validateCircuit(_window.vars, _window.params);
+    return { vars: _window.vars, params: _window.params };
+}
+```
+
+`new Function` runs the file with the full rights of the page or process, like any script you
+load. Run circuits you wrote or trust.
+
+## The model
+
+``` {.javascript file=src/simulation/intracellular/cytoplasmState.js}
+<<cs-exports>>
+
+<<cs-orphans>>
+
+<<cs-set-model>>
+
+<<cs-set-parameter>>
+
+<<cs-reset>>
+```
+
+### What it holds
+
+| Name | Holds |
+|---|---|
+| `parameters` | the circuit's parameters, a copy that sliders and overrides change |
+| `variables` | `{ int: { X: { val } }, ext: { Y: { val } } }`, the values the equations see for the cell being computed |
+| `intSpeciesNames`, `extSpeciesNames` | the species, in the order of the circuit file |
+| `intEquations`, `extEquations` | each species' `eq`: rate inside the cell, secretion outside |
+| `transport` | per extracellular species, its `diffusion`, `uptake` and `decay` functions |
+| `interiorManager[X]` | a `Map` from cell id to the concentration of `X` in that cell |
+| `exteriorManager[Y]` | a `Map` from cell id to the concentration of `Y` at that cell's node |
+| `concentrationsState[Y]` | the grid of `Y`: the field `conc`, and the `sources` and `sinks` the cells write into it |
+| `lineage` | the lineage of the trajectory file, from cell id to mother id |
+
+The engine keeps its **own** `variables` object and never writes into the circuit it was given.
+The circuit's `val` functions are kept aside as the initial values, and `variables` carries only
+numbers. (An earlier version reused the circuit's `val` fields for the current values; loading the
+same circuit a second time, which is what the browser's *Reset* does, then failed because the
+initial-value functions had been overwritten by numbers. A [unit test](tests.qmd#unit-set-model)
+now guards this.)
+
+`lineage` is replaced (not mutated) when a model is set, so it is exported as a live `let` binding;
+everything else is mutated in place, so that importers keep valid references.
+
+``` {.javascript #cs-exports}
+import { validateSpecies } from '../equations.js';
+
+export const parameters = {};
+export const variables = { int: {}, ext: {} };
+export const intSpeciesNames = [];
+export const extSpeciesNames = [];
+export const intEquations = {};
+export const extEquations = {};
+export const transport = {};
+export const interiorManager = {};
+export const exteriorManager = {};
+export const concentrationsState = {};
+export let lineage = null;
+const initialValue = { int: {}, ext: {} };
+```
+
+### Cells without a simulated parent
+
+A cell that appears although its mother was never simulated cannot inherit a state. That happens
+when a run starts after the first frame of the file, or when the trajectory file lost track of a
+mother. Such a cell starts from the circuit's initial values, like a cell of the first frame, and is
+counted; the first is reported with a warning, the rest only counted. `orphanCount()` is written
+into each run's `run.json` (`cellsWithoutSimulatedParent`). The counter is incremented once per cell,
+on its first species.
+
+``` {.javascript #cs-orphans}
+let orphanCells = 0;
+let warnedOrphan = false;
+
+export const orphanCount = () => orphanCells;
+
+export const initialConcentrationForOrphan = (speciesName, ID, parent, isFirstSpecies) => {
+    if (isFirstSpecies) {
+        orphanCells++;
+        if (!warnedOrphan) {
+            warnedOrphan = true;
+            console.warn(`Cell ${ID} has no simulated parent (parent ${parent}); it starts from the initial condition `
+                + 'of the circuit. Further such cells are only counted.');
+        }
+    }
+    return initialValue.int[speciesName]();
+};
+```
+
+### Setting a model
+
+`setModel` always starts from a clean state, so that loading a new circuit, or re-initialising
+with changed parameters, replaces the previous model completely. It checks the species, copies the
+parameters, and then, species by species in the order of the file, records the equations, keeps
+the initial-value function aside, and creates the per-cell maps. Each extracellular species also
+gets its transport functions (a missing `decay` means none) and three grids of the size of the
+diffusion grid, all zero.
+
+Finally every cell of the first frame gets its initial values. The order matters: a circuit that
+calls `Math.random()` in `val` draws once per cell, in the order of the cells in the first frame,
+and within a cell in the order of the species. That order decides which cell gets which draw, and
+hence, for a given seed, which cells are producers.
+
+``` {.javascript #cs-set-model}
+export const setModel = (params, vars, config, bacteriaData, lineageMap) => {
+    resetModel();
+    validateSpecies(vars);
+    Object.assign(parameters, params);
+    const gridSize = config.GRID.WIDTH * config.GRID.HEIGHT;
+
+    for (const [name, species] of Object.entries(vars.int)) {
+        intSpeciesNames.push(name);
+        intEquations[name] = species.eq;
+        initialValue.int[name] = species.val;
+        variables.int[name] = { val: 0 };
+        interiorManager[name] = new Map();
+    }
+    for (const [name, species] of Object.entries(vars.ext)) {
+        extSpeciesNames.push(name);
+        extEquations[name] = species.eq;
+        initialValue.ext[name] = species.val;
+        transport[name] = {
+            diffusion: species.diffusion,
+            uptake: species.uptake,
+            decay: species.decay ?? (() => 0),
+        };
+        variables.ext[name] = { val: 0 };
+        exteriorManager[name] = new Map();
+        concentrationsState[name] = {
+            conc: new Float64Array(gridSize),
+            sources: new Float64Array(gridSize),
+            sinks: new Float64Array(gridSize),
+        };
+    }
+
+    for (const { id } of bacteriaData) {
+        for (const name of intSpeciesNames) interiorManager[name].set(id, initialValue.int[name]());
+        for (const name of extSpeciesNames) exteriorManager[name].set(id, initialValue.ext[name]());
+    }
+    lineage = lineageMap;
+
+    return concentrationsState;
+};
+```
+
+### Changing a parameter, and starting over
+
+`setParameter` changes one parameter of the running model. The browser's sliders use it, through
+[the signalling step's wrapper](engine-signalling.qmd#invalidating-a-converged-field), which also
+forgets any converged field. `resetModel` clears everything (maps, species lists, grids, equations,
+transport functions, variables, parameters, the initial values and the orphan count), so that a
+different circuit can be loaded; the tests use it between cases.
+
+``` {.javascript #cs-set-parameter}
+export const setParameter = (paramName, value) => {
+    parameters[paramName] = value;
+};
+```
+
+``` {.javascript #cs-reset}
+const clear = (object) => {
+    for (const key of Object.keys(object)) delete object[key];
+};
+
+export const resetModel = () => {
+    for (const managers of [interiorManager, exteriorManager]) {
+        for (const map of Object.values(managers)) map.clear();
+        clear(managers);
+    }
+    intSpeciesNames.length = 0;
+    extSpeciesNames.length = 0;
+    for (const object of [parameters, variables.int, variables.ext, intEquations, extEquations,
+        transport, concentrationsState, initialValue.int, initialValue.ext]) {
+        clear(object);
+    }
+    lineage = null;
+    orphanCells = 0;
+    warnedOrphan = false;
+};
+```
+
+## Playback state and the length of a frame
+
+``` {.javascript file=src/simulation/stateManager.js}
+<<sm-seal>>
+
+<<sm-states>>
+
+<<sm-doubling-time>>
+
+<<sm-histories>>
+```
+
+Both records of a run are sealed, so that a typo in a field name throws instead of quietly adding a
+field.
+
+``` {.javascript #sm-seal}
+const sealObject = (obj) => {
+    Object.seal(obj);
+    Object.preventExtensions(obj);
+    return obj;
+};
+```
+
+The browser keeps a small session record: the id of a pending animation frame, the **current
+frame**, and whether the simulation is playing. The current frame starts at 1, which is why runs
+start on series index 1 (see [Frame numbering](engine-trajectories.qmd#frame-numbering)). The
+constants of a run are the number of frames and the duration of a frame in minutes.
+
+``` {.javascript #sm-states}
+export const createStates = () => {
+    const session = {
+        animationFrameId: null,
+        currentTimeStep: 1,
+        play: false,
+    };
+    sealObject(session);
+    return { session };
+};
+
+export const createConstants = () => sealObject({
+    numberOfTimeSteps: 0,
+    fromStepToMinutes: 0,
+});
+```
+
+### Doubling time and frame duration
+
+The duration of a frame is the doubling time divided by the
+[mean cell lifetime in frames](engine-trajectories.qmd#the-mean-cell-lifetime). The doubling time
+is the circuit's `DOUBLING_TIME_MINUTES`, and nothing else: the engine does not look for a growth
+rate under any particular name, so a circuit is free to call its parameters what it likes. A
+circuit that dilutes its species by growth derives the rate from this same setting
+([Growth and dilution](circuits.qmd#growth-and-dilution)), so the two cannot disagree.
+
+There is no default. A missing or non-positive doubling time is an error naming the setting,
+because a silently assumed one would change the length of every frame.
+
+``` {.javascript #sm-doubling-time}
+export const doublingTimeMinutes = (params = {}) => {
+    const value = params.DOUBLING_TIME_MINUTES;
+    if (!(Number.isFinite(value) && value > 0)) {
+        throw new Error(`The circuit must define params.DOUBLING_TIME_MINUTES as a positive number (got ${value}).`);
+    }
+    return value;
+};
+```
+
+### Histories for the browser's plots
+
+The browser's time-series plot shows the mean of every intracellular species over the run. These
+four functions keep one array per species: `createHistories` sizes them, `resetHistories` empties
+them, `updateHistories` appends one mean per species, and `getHistories` returns them with a
+matching array of step indices, in the layout the plot expects.
+
+``` {.javascript #sm-histories}
+let numberOfSpecies = 0;
+let meanHistories = [];
+
+export const createHistories = (speciesCount) => {
+    numberOfSpecies = speciesCount;
+    meanHistories = Array.from({ length: speciesCount }, () => []);
+};
+
+export const resetHistories = () => {
+    if (numberOfSpecies === 0) return;
+    meanHistories = Array.from({ length: numberOfSpecies }, () => []);
+};
+
+export const updateHistories = (means) => {
+    means.slice(0, numberOfSpecies).forEach((mean, index) => {
+        meanHistories[index].push(mean);
+    });
+};
+
+export const getHistories = () => {
+    const dataLength = meanHistories[0]?.length || 0;
+    const timeIndices = Array.from({ length: dataLength }, (_, index) => index);
+    return [[timeIndices, ...meanHistories]];
+};
+```

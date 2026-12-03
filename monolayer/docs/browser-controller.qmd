@@ -1,0 +1,1008 @@
+---
+title: "The controller"
+subtitle: "`src/views/controller-view.js`, `src/views/controller-ui.js`, `src/views/controller-handlers.js`, `src/lib/examples.js`"
+---
+
+The controller is the page that opens first: a short introduction and a
+[Tweakpane](https://tweakpane.github.io/docs/) panel with four tabs — **Execution** (load a
+circuit and trajectories, start, pause, save frames), **Parameters** (every parameter of the
+circuit, editable while it runs), **Visualization** (what the 3D scene shows and in which
+colours) and **Dashboards** (open the scene, plot, monitor and phase-portrait windows). Every
+action becomes a message to the [simulation worker](browser-worker.qmd); the controller itself
+computes nothing except parsing trajectory files.
+
+One page can run several simulations side by side (**Clone Simulation**), each in its own worker
+and with its own panel.
+
+The three modules split the page along the usual lines: `controller-view.js` owns the
+simulations of the page, `controller-ui.js` only *builds* a panel (it knows nothing about
+workers), and `controller-handlers.js` wires a panel to a worker — what each button sends, and
+what each answer from the worker changes in the panel. `examples.js` is the list of examples
+offered in the panel.
+
+## Overview
+
+``` {.javascript file=src/views/controller-view.js}
+<<controller-imports>>
+
+<<controller-names>>
+
+<<controller-choose-name>>
+
+<<controller-mount>>
+
+<<controller-introduction>>
+
+<<controller-clone>>
+
+<<controller-new-simulation>>
+```
+
+``` {.javascript file=src/views/controller-ui.js}
+<<ui-pane>>
+
+<<ui-examples>>
+
+<<ui-own-files>>
+
+<<ui-status>>
+
+<<ui-run>>
+
+<<ui-other-pages>>
+
+<<ui-return>>
+}
+```
+
+``` {.javascript file=src/views/controller-handlers.js}
+<<handlers-imports>>
+
+<<handlers-head>>
+
+<<handlers-seed>>
+
+<<handlers-files>>
+
+<<handlers-examples>>
+
+<<handlers-playback>>
+
+<<handlers-dashboards>>
+
+<<handlers-messages>>
+
+<<handlers-status>>
+
+<<handlers-parameters>>
+
+<<handlers-saving>>
+
+<<handlers-visualization>>
+
+<<handlers-utilities>>
+
+    return { onMessage };
+}
+```
+
+``` {.javascript file=src/lib/examples.js}
+<<examples-imports>>
+
+<<examples-list>>
+
+<<examples-fetch>>
+```
+
+## The page
+
+### Simulations and their names
+
+Every simulation is a SharedWorker with a name. Names must be unique within the page; a name
+already used by another window is only reused if the user explicitly chooses to attach to that
+simulation (and then this page does not own it: it never terminates it).
+
+Each simulation is one thread. `navigator.hardwareConcurrency` counts hardware threads, typically
+two per physical core, and a CPU-bound simulation gains little from the second thread of a core:
+measured on a 6-core/12-thread Xeon, 5 simulations ran at about 5 frames/s in total and 11 at
+only about 6. Beyond about half the reported count the page therefore asks for confirmation — a
+soft limit, not a cap. For many runs, the [batch runner](batch.qmd) is the better tool.
+
+``` {.javascript #controller-imports}
+import { connectToWorker, probeWorker } from '../lib/worker-client.js';
+import { createControllerUI } from './controller-ui.js';
+import { wireControllerHandlers } from './controller-handlers.js';
+import { randomSeed } from '../simulation/equations.js';
+```
+
+``` {.javascript #controller-names}
+const usedNames = new Set();
+
+let ownedCount = 0;
+const recommendedMax = Math.max(1, Math.floor((navigator.hardwareConcurrency || 2) / 2));
+
+const confirmBeyondRecommended = () => ownedCount < recommendedMax || confirm(
+    `This page already runs ${ownedCount} simulations. This computer has about ${recommendedMax} `
+    + 'physical CPU cores, so additional simulations add little speed in total and slow all of them '
+    + 'down. Each one also keeps its own copy of the trajectory data in memory.\n\n'
+    + 'For many runs, the headless batch runner (npm run batch) is better suited.\n\n'
+    + 'Create another simulation anyway?');
+
+const nextFreeName = () => {
+    let i = 1;
+    while (usedNames.has(String(i))) i++;
+    return String(i);
+};
+```
+
+`chooseSimulationName` asks for a name until it is unused in this page and either unused in other
+windows, or (if attaching is allowed) the user chooses to attach to the simulation running
+elsewhere. It returns `null` if the user cancels.
+
+``` {.javascript #controller-choose-name}
+async function chooseSimulationName(message, allowAttach) {
+    let suggestion = nextFreeName();
+    for (;;) {
+        const input = prompt(message, suggestion);
+        if (input === null) return null;
+        const name = input.trim();
+        if (!name) {
+            alert('Simulation name cannot be empty.');
+            continue;
+        }
+        if (usedNames.has(name)) {
+            alert(`A simulation named "${name}" already exists in this window.`);
+            suggestion = nextFreeName();
+            continue;
+        }
+        const { fresh, seed } = await probeWorker(name);
+        if (fresh) return confirmBeyondRecommended() ? { name, owner: true, seed } : null;
+        if (allowAttach && confirm(`A simulation named "${name}" is already running in another window. Attach to it?`)) {
+            return { name, owner: false, seed };
+        }
+        if (!allowAttach) alert(`A simulation named "${name}" is already running in another window.`);
+        suggestion = nextFreeName();
+    }
+}
+```
+
+### Opening the page
+
+Asking for a name before showing anything is a puzzling first question, so the page starts
+simulation "1" straight away when no other window is running it, and only asks when one is.
+Above the panel it shows the three steps from the page to a running simulation.
+
+``` {.javascript #controller-mount}
+export async function mountControllerView() {
+    document.body.appendChild(createIntroduction());
+    const first = await probeWorker('1');
+    const choice = first.fresh
+        ? { name: '1', owner: true, seed: first.seed }
+        : await chooseSimulationName('A simulation named "1" is already running in another window. Enter a name for a new simulation, or "1" to attach to it:', true);
+    if (choice) initializeNewSimulation(choice);
+}
+```
+
+``` {.javascript #controller-introduction}
+function createIntroduction() {
+    const intro = document.createElement('div');
+    intro.id = 'intro';
+    intro.innerHTML = `
+        <h1>monolayer</h1>
+        <p>Signalling circuits in a growing bacterial monolayer, simulated in your browser.</p>
+        <ol>
+            <li>Under <b>Examples</b>, choose an example and press <b>Load</b> — or load a circuit file and a trajectory file of your own under <b>Your own files</b>.</li>
+            <li>Under <b>Run</b>, press <b>Initialize</b>. The simulation starts.</li>
+            <li>Open the <b>Dashboards</b> tab to watch the colony (3D scene), the mean concentrations (plot) and the simulated time (monitor).</li>
+        </ol>
+        <p>Cells are coloured by their concentrations; choose the colours, and how strongly each species counts, in the <b>Visualization</b> tab.</p>`;
+    return intro;
+}
+```
+
+### Cloning
+
+**Clone Simulation** starts a new simulation with the same circuit, trajectories, parameter
+changes, saving settings and colours as an existing one, but a new seed and a new name. The
+packed trajectories are shared by reference within the page; each worker receives its own copy.
+
+``` {.javascript #controller-clone}
+async function cloneSimulation(sourceState) {
+    const choice = await chooseSimulationName('Enter name for the new simulation:', false);
+    if (!choice) return;
+    initializeNewSimulation(choice, {
+        circuitText: sourceState.circuitText,
+        circuitFileTitle: sourceState.circuitFileTitle,
+        trajectories: sourceState.trajectories,
+        dataFileTitle: sourceState.dataFileTitle,
+        paramOverrides: { ...sourceState.paramOverrides },
+        savingEnabled: sourceState.savingEnabled,
+        savingFrequency: sourceState.savingFrequency,
+        bacteriaColors: structuredClone(sourceState.bacteriaColors),
+    });
+}
+```
+
+### A new simulation
+
+`initializeNewSimulation` adds a panel, keeps the simulation's configuration in `state` (what
+clones copy), wires the panel to the worker, and sends the seed. Saving starts **off** (see
+[the worker](browser-worker.qmd#state)).
+
+The worker answers a command on the port that sent it, whatever that port subscribed to, so the
+controller subscribes only to the one topic it needs, `state:save`.
+
+When the simulation is a clone, the settings are sent before the files, so that they are in place
+when the files arrive; the parameter changes are applied when the worker confirms the circuit
+(`circuit:loaded`, [below](#messages-from-the-worker)).
+
+``` {.javascript #controller-new-simulation}
+function initializeNewSimulation({ name: workerName, owner, seed: workerSeed }, cloneData = null) {
+    usedNames.add(workerName);
+    if (owner) ownedCount++;
+
+    const paneDiv = document.createElement('div');
+    paneDiv.id = 'pane';
+    document.body.appendChild(paneDiv);
+
+    const ui = createControllerUI(paneDiv, workerName);
+
+    const state = {
+        workerName,
+        ownsWorker: owner,
+        seed: owner ? randomSeed() : workerSeed,
+
+        circuitLoaded: false,
+        circuitText: '',
+        circuitFileTitle: '',
+        pendingCircuits: [],
+        circuitError: null,
+
+        dataLoaded: false,
+        trajectories: null,
+        dataFileTitle: '',
+        pendingTrajectories: null,
+        trajectoriesError: null,
+
+        paramOverrides: {},
+        savingEnabled: false,
+        savingFrequency: 40,
+        bacteriaColors: {},
+    };
+
+    let send = () => {};
+    const { onMessage } = wireControllerHandlers({
+        sendMessage: (msg) => send(msg),
+        ui,
+        state,
+        cloneSimulation,
+    });
+
+    ({ send } = connectToWorker(['state:save'], onMessage, workerName));
+
+    ui.seedState.seed = state.seed;
+    ui.seedBinding.refresh();
+    if (owner) send({ type: 'command:setSeed', data: { seed: state.seed } });
+
+    if (cloneData) {
+        Object.assign(state, cloneData);
+        send({ type: 'command:setSaving', data: { enabled: cloneData.savingEnabled } });
+        send({ type: 'command:setSavingFrequency', data: { frequency: cloneData.savingFrequency } });
+        send({ type: 'command:loadCircuit', data: { text: cloneData.circuitText, filename: cloneData.circuitFileTitle } });
+        if (cloneData.trajectories) {
+            send({ type: 'command:loadTrajectories', data: { trajectories: cloneData.trajectories } });
+        }
+    }
+}
+```
+
+## The panel
+
+The **Execution** tab, top to bottom: **Examples** (open by default: choose an example and load
+it), **Your own files** (a circuit file and a trajectory file from the user's disk), what is
+loaded, **Run** (seed, initialise, run/pause, reset, step, clone — disabled until both a circuit
+and trajectories are loaded) and **Save frames**.
+
+``` {.javascript #ui-pane}
+import { Pane } from 'tweakpane';
+import { EXAMPLES } from '../lib/examples.js';
+
+export function createControllerUI(paneDiv, workerName) {
+    const pane = new Pane({ title: `Simulation ${workerName}`, container: paneDiv });
+    const tab = pane.addTab({
+        pages: [
+            { title: 'Execution' },
+            { title: 'Parameters' },
+            { title: 'Visualization' },
+            { title: 'Dashboards' },
+        ],
+    });
+
+    const executionPage = tab.pages[0];
+```
+
+``` {.javascript #ui-examples}
+    const examplesFolder = executionPage.addFolder({ title: 'Examples', expanded: true });
+    const exampleChoice = { key: EXAMPLES[0].key };
+    examplesFolder.addBinding(exampleChoice, 'key', {
+        label: 'Example',
+        options: Object.fromEntries(EXAMPLES.map((example) => [example.label, example.key])),
+    });
+    const loadExampleBtn = examplesFolder.addButton({ title: '⬇ Load', label: 'Circuit + trajectories' });
+```
+
+``` {.javascript #ui-own-files}
+    const ownFilesFolder = executionPage.addFolder({ title: 'Your own files', expanded: false });
+    const loadCircuitBtn = ownFilesFolder.addButton({ title: '📂', label: 'Circuit file' });
+    const loadTrajectoriesBtn = ownFilesFolder.addButton({ title: '📂', label: 'Trajectory file' });
+
+    executionPage.addBlade({ view: 'separator' });
+```
+
+Two read-only lines say what is loaded, what is being loaded, or why a file could not be loaded.
+They are multi-line so that an error message from the engine can be read in full, together
+with the name of the file still in use.
+
+``` {.javascript #ui-status}
+    const status = { circuit: 'Not loaded', trajectories: 'Not loaded' };
+    const circuitStatus = executionPage.addBinding(status, 'circuit', {
+        readonly: true,
+        multiline: true,
+        rows: 3,
+        label: 'Circuit',
+    });
+    const trajectoriesStatus = executionPage.addBinding(status, 'trajectories', {
+        readonly: true,
+        multiline: true,
+        rows: 3,
+        label: 'Trajectories',
+    });
+
+    executionPage.addBlade({ view: 'separator' });
+```
+
+The seed is the seed of the random draws in the circuit file — for instance which first-frame
+cells are producers — and is used at Initialize and Reset, so a run is reproducible from its
+seed.
+
+``` {.javascript #ui-run}
+    const execFolder = executionPage.addFolder({ title: 'Run' });
+    execFolder.disabled = true;
+
+    const seedState = { seed: 0 };
+    const seedBinding = execFolder.addBinding(seedState, 'seed', {
+        label: 'Seed', step: 1, min: 0, max: 4294967295, format: (v) => String(Math.round(v)),
+    });
+    const newSeedBtn = execFolder.addButton({ title: '🎲', label: 'New seed' });
+    const initBtn = execFolder.addButton({ title: '🚀', label: 'Initialize' });
+    const playBtn = execFolder.addButton({ title: '▶/⏸', label: 'Run / Pause' });
+    const resetBtn = execFolder.addButton({ title: '↺', label: 'Reset' });
+    const stepBtn = execFolder.addButton({ title: '⏭', label: 'Step Forward' });
+    const cloneBtn = execFolder.addButton({ title: '⎘', label: 'Clone Simulation' });
+
+    const dataCollectFolder = executionPage.addFolder({ title: 'Save frames', expanded: false });
+    dataCollectFolder.disabled = true;
+    const startSaveBtn = dataCollectFolder.addButton({ title: '💾 Start Saving', label: 'Save state' });
+    const stopSaveBtn = dataCollectFolder.addButton({ title: '⏹ Stop Saving', label: 'Save state' });
+```
+
+The other three tabs are filled when a circuit is loaded (Parameters, Visualization) or hold
+fixed buttons (Dashboards). `base` is the address of this page without its query, from which
+the dashboards' addresses are made.
+
+``` {.javascript #ui-other-pages}
+    const paramsPage = tab.pages[1];
+    const paramsFolder = paramsPage.addFolder({ title: 'Parameters' });
+    paramsFolder.disabled = true;
+
+    const vizPage = tab.pages[2];
+    vizPage.disabled = true;
+
+    const dashPage = tab.pages[3];
+    const base = `${location.origin}${location.pathname}`;
+    const openWindows = [];
+
+    const open3dBtn = dashPage.addButton({ title: '🖥️  3D Scene' });
+    const openPlotBtn = dashPage.addButton({ title: '📊  Plot' });
+    const openOverlayBtn = dashPage.addButton({ title: '⏱  Monitor' });
+    const openPhasePortraitBtn = dashPage.addButton({ title: '📈  Phase Portrait' });
+    dashPage.addBlade({ view: 'separator' });
+    const openAllBtn = dashPage.addButton({ title: '🚀  Open All' });
+    const closeAllBtn = dashPage.addButton({ title: '🛑  Close All' });
+```
+
+``` {.javascript #ui-return}
+    return {
+        exampleChoice,
+        loadExampleBtn,
+        loadCircuitBtn,
+        loadTrajectoriesBtn,
+        status,
+        circuitStatus,
+        trajectoriesStatus,
+        execFolder,
+        seedState,
+        seedBinding,
+        newSeedBtn,
+        initBtn,
+        playBtn,
+        resetBtn,
+        stepBtn,
+        cloneBtn,
+        dataCollectFolder,
+        startSaveBtn,
+        stopSaveBtn,
+        paramsFolder,
+        vizPage,
+        base,
+        openWindows,
+        open3dBtn,
+        openPlotBtn,
+        openOverlayBtn,
+        openPhasePortraitBtn,
+        openAllBtn,
+        closeAllBtn,
+    };
+```
+
+## What the buttons do
+
+``` {.javascript #handlers-imports}
+import { randomSeed } from '../simulation/equations.js';
+import { processFileData } from '../simulation/dataProcessor.js';
+import { packTrajectories } from '../simulation/trajectories.js';
+import { EXAMPLES, DEMO_TRAJECTORIES, fetchText } from '../lib/examples.js';
+```
+
+``` {.javascript #handlers-head}
+export function wireControllerHandlers({ sendMessage, ui, state, cloneSimulation }) {
+    const {
+        exampleChoice,
+        loadExampleBtn,
+        loadCircuitBtn,
+        loadTrajectoriesBtn,
+        status,
+        circuitStatus,
+        trajectoriesStatus,
+        execFolder,
+        seedState,
+        seedBinding,
+        newSeedBtn,
+        initBtn,
+        playBtn,
+        resetBtn,
+        stepBtn,
+        cloneBtn,
+        dataCollectFolder,
+        startSaveBtn,
+        stopSaveBtn,
+        paramsFolder,
+        vizPage,
+        base,
+        openWindows,
+        open3dBtn,
+        openPlotBtn,
+        openOverlayBtn,
+        openPhasePortraitBtn,
+        openAllBtn,
+        closeAllBtn,
+    } = ui;
+
+    cloneBtn.on('click', () => cloneSimulation(state));
+```
+
+### Seed
+
+``` {.javascript #handlers-seed}
+    const setSeed = (seed) => {
+        state.seed = seed >>> 0;
+        sendMessage({ type: 'command:setSeed', data: { seed: state.seed } });
+    };
+    seedBinding.on('change', (ev) => setSeed(Math.round(ev.value)));
+    newSeedBtn.on('click', () => {
+        seedState.seed = randomSeed();
+        seedBinding.refresh();
+        setSeed(seedState.seed);
+    });
+```
+
+### Your own files
+
+Everything that loads files — the user's own files and the [examples](#examples) — goes through
+the two functions of this section, so an example is loaded exactly as a user's file would be.
+
+```{mermaid}
+flowchart LR
+  OF["Your own files<br/>(file picker)"] --> LC[loadCircuit]
+  EX["Examples<br/>(bundled circuit text,<br/>fetched trajectories)"] --> LC
+  OF --> LT[loadTrajectories]
+  EX --> LT
+  LC -- "command:loadCircuit<br/>(text)" --> W[(worker)]
+  LT -- "parse + pack, then<br/>command:loadTrajectories" --> W
+  W -- "circuit:loaded / circuit:failed" --> H[onMessage]
+  W -- "trajectories:loaded" --> H
+```
+
+**A circuit file** is sent to the worker as text; the worker evaluates and checks it and answers
+`circuit:loaded` or `circuit:failed`. Until the answer arrives the file is *pending*: its text
+becomes the simulation's circuit (`state.circuitText`, what a clone copies) only once the worker
+has accepted it, so a file that fails to load never replaces a working circuit. Answers arrive in
+the order of the commands, so the pending files are a queue. Loading a circuit forgets the
+parameter changes made with the sliders.
+
+**A trajectory file** is parsed **once, here**, and packed into typed arrays
+([Reading the cell trajectories](engine-trajectories.qmd)); every simulation, and every clone,
+receives a copy of the packed arrays instead of the raw text, which it would have to parse into
+hundreds of thousands of objects. A file that cannot be parsed leaves the previous trajectories
+in place and says why in the status line.
+
+``` {.javascript #handlers-files}
+    const loadCircuit = (text, filename) => {
+        state.paramOverrides = {};
+        state.circuitError = null;
+        state.pendingCircuits.push({ text, filename });
+        sendMessage({ type: 'command:loadCircuit', data: { text, filename } });
+        updateStatus();
+    };
+
+    const loadTrajectories = (text, filename) => {
+        let trajectories;
+        try {
+            trajectories = packTrajectories(processFileData(text, filename));
+        } catch (err) {
+            trajectoriesFailed(`Could not read ${filename}: ${err.message}`);
+            return;
+        }
+        state.trajectories = trajectories;
+        state.dataFileTitle = filename;
+        state.pendingTrajectories = filename;
+        state.trajectoriesError = null;
+        sendMessage({ type: 'command:loadTrajectories', data: { trajectories } });
+        updateStatus();
+    };
+
+    const trajectoriesFailed = (message) => {
+        state.pendingTrajectories = null;
+        state.trajectoriesError = state.dataLoaded
+            ? `${message}\n${state.dataFileTitle} is still loaded.`
+            : message;
+        updateStatus();
+    };
+
+    loadCircuitBtn.on('click', () => pickFile('.js', loadCircuit));
+    loadTrajectoriesBtn.on('click', () => pickFile('.json', loadTrajectories));
+```
+
+### Examples
+
+An example is a circuit and a trajectory file, loaded with one button: the quickest way from the
+page to a running simulation, and a working starting point for writing a circuit of one's own.
+
+The examples are the circuit files of the repository's `circuits/` folder
+([Circuits](circuits.qmd)) — the same files the batch runner and the tests use, not copies. Vite
+puts them into the page at build time: an import with the `?raw` suffix gives the text of the
+file, which is exactly what the file picker would have read. The trajectories are the demo file
+`data/demo-trajectories.json` (40 frames of a growing colony, 2.4 MB); an import with the `?url`
+suffix gives its address, and Vite copies the file next to the built page. It is fetched only
+when an example is loaded, and only once per simulation: every example uses the same
+trajectories.
+
+Each example also suggests colours for the [Visualization tab](#visualisation): which species
+to show, and an intensity that suits the concentrations the circuit reaches on the demo
+trajectories (a reporter `G` of up to about 1000 molecules in *Secrete and sense*, about 150 in
+*Two signals*); retune them when a circuit's parameters change much. Loading an example replaces
+the colours chosen so far.
+
+To add an example, add a circuit file to `circuits/` and an entry to `EXAMPLES`.
+
+``` {.javascript #examples-imports}
+import secreteAndSense from '../../circuits/secrete-and-sense.js?raw';
+import twoSignals from '../../circuits/two-signals.js?raw';
+import demoTrajectoriesUrl from '../../data/demo-trajectories.json?url';
+```
+
+``` {.javascript #examples-list}
+export const DEMO_TRAJECTORIES = { name: 'demo-trajectories.json', url: demoTrajectoriesUrl };
+
+const yellow = (intensity) => ({ r: 255, g: 255, b: 0, a: 1, intensity });
+const cyan = (intensity) => ({ r: 0, g: 255, b: 255, a: 1, intensity });
+
+export const EXAMPLES = [
+    {
+        key: 'secrete-and-sense',
+        label: 'Secrete and sense: producers secrete one signal, every cell responds',
+        circuitFile: 'secrete-and-sense.js',
+        circuit: secreteAndSense,
+        colors: { G: yellow(0.001), producer: cyan(1) },
+    },
+    {
+        key: 'two-signals',
+        label: 'Two signals: a slow activator and a fast inhibitor',
+        circuitFile: 'two-signals.js',
+        circuit: twoSignals,
+        colors: { G: yellow(0.006) },
+    },
+];
+```
+
+``` {.javascript #examples-fetch}
+export async function fetchText(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`${url}: ${response.status} ${response.statusText}`);
+    return response.text();
+}
+```
+
+The **⬇ Load** button sets the example's colours, loads its circuit, and — unless they are
+already loaded — fetches the demo trajectories and loads them, through `loadCircuit` and
+`loadTrajectories` above.
+
+``` {.javascript #handlers-examples}
+    async function loadExample(example) {
+        state.bacteriaColors = structuredClone(example.colors);
+        loadCircuit(example.circuit, example.circuitFile);
+
+        if (state.trajectories && state.dataFileTitle === DEMO_TRAJECTORIES.name) return;
+        state.pendingTrajectories = DEMO_TRAJECTORIES.name;
+        state.trajectoriesError = null;
+        updateStatus();
+        let text;
+        try {
+            text = await fetchText(DEMO_TRAJECTORIES.url);
+        } catch (err) {
+            trajectoriesFailed(`Could not download ${DEMO_TRAJECTORIES.name}: ${err.message}`);
+            return;
+        }
+        loadTrajectories(text, DEMO_TRAJECTORIES.name);
+    }
+
+    loadExampleBtn.on('click', () => {
+        loadExample(EXAMPLES.find((example) => example.key === exampleChoice.key));
+    });
+```
+
+### Playback and saving
+
+``` {.javascript #handlers-playback}
+    initBtn.on('click', () => sendMessage({ type: 'command:init' }));
+    playBtn.on('click', () => sendMessage({ type: 'command:toggle' }));
+    resetBtn.on('click', () => sendMessage({ type: 'command:reset' }));
+    stepBtn.on('click', () => sendMessage({ type: 'command:stepForward' }));
+
+    const setSaving = (enabled) => {
+        state.savingEnabled = enabled;
+        sendMessage({ type: 'command:setSaving', data: { enabled } });
+    };
+    startSaveBtn.on('click', () => setSaving(true));
+    stopSaveBtn.on('click', () => setSaving(false));
+```
+
+### Dashboards
+
+Each dashboard is a separate window showing this simulation (`?view=…&worker=<name>`, see
+[the router](browser.qmd#the-page)); the page keeps track of the windows it opened so that
+**Close All**, and closing the page, close them. Closing the page also ends the simulation, if
+this page created it.
+
+``` {.javascript #handlers-dashboards}
+    const dashboards = {
+        '3d': { name: 'scene', features: 'width=800,height=600' },
+        plot: { name: 'plot', features: 'width=1600,height=300' },
+        overlay: { name: 'overlay', features: 'width=400,height=250' },
+        'phase-portrait': { name: 'phase-portrait', features: 'width=800,height=600' },
+    };
+    const openView = (view) => openDashboard(
+        `${base}?view=${view}&worker=${state.workerName}`,
+        `${dashboards[view].name}-${state.workerName}`,
+        dashboards[view].features,
+    );
+
+    open3dBtn.on('click', () => openView('3d'));
+    openPlotBtn.on('click', () => openView('plot'));
+    openOverlayBtn.on('click', () => openView('overlay'));
+    openPhasePortraitBtn.on('click', () => openView('phase-portrait'));
+    openAllBtn.on('click', () => Object.keys(dashboards).forEach(openView));
+    closeAllBtn.on('click', closeAllDashboards);
+
+    window.addEventListener('beforeunload', () => {
+        closeAllDashboards();
+        if (state.ownsWorker) sendMessage({ type: 'command:terminate' });
+    });
+```
+
+### Messages from the worker {#messages-from-the-worker}
+
+- `circuit:loaded`: the first pending circuit becomes the simulation's circuit; the panel builds
+  the parameter sliders and the Visualization tab.
+- `circuit:failed`: the first pending circuit is dropped and the status line shows the worker's
+  message — and, if a circuit was loaded before, that it is still the one in use.
+- `trajectories:loaded`: the saving controls are enabled.
+- `state:save`: a frame becomes a download named after the simulation, the seed and the frame,
+  so that downloads of simulations running in parallel can be told apart and sorted per run. It
+  is written with plain `JSON.stringify`, exactly like the batch runner's frame files.
+
+After every message the status lines and the Run folder are brought up to date.
+
+``` {.javascript #handlers-messages}
+    function onMessage(msg) {
+        switch (msg.type) {
+            case 'circuit:loaded': {
+                const loaded = state.pendingCircuits.shift();
+                if (loaded) state.circuitText = loaded.text;
+                state.circuitLoaded = true;
+                state.circuitFileTitle = msg.data.fileTitle;
+                buildParamSliders(msg.data.params);
+                buildVisualizationTab(msg.data.intSpeciesNames, msg.data.extSpeciesNames);
+                break;
+            }
+
+            case 'circuit:failed':
+                state.pendingCircuits.shift();
+                state.circuitError = state.circuitLoaded
+                    ? `${msg.data.message}\n${state.circuitFileTitle} is still loaded.`
+                    : msg.data.message;
+                break;
+
+            case 'trajectories:loaded':
+                state.dataLoaded = true;
+                state.dataFileTitle = msg.data.fileTitle || state.dataFileTitle;
+                state.pendingTrajectories = null;
+                buildSavingFrequencySlider();
+                break;
+
+            case 'state:save': {
+                const json = JSON.stringify(msg.data.data);
+                const blob = new Blob([json], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                const safeName = state.workerName.replace(/[^\w.-]/g, '-');
+                a.download = `${safeName}_seed-${state.seed}_${msg.data.filename}`;
+                a.click();
+                URL.revokeObjectURL(url);
+                break;
+            }
+        }
+        updateStatus();
+        checkReady();
+    }
+```
+
+Each status line shows, in order of precedence: why the last file could not be loaded, which
+file is being loaded, which file is loaded, or that nothing is.
+
+``` {.javascript #handlers-status}
+    function checkReady() {
+        execFolder.disabled = !(state.dataLoaded && state.circuitLoaded);
+    }
+
+    function circuitStatusText() {
+        if (state.circuitError) return state.circuitError;
+        const pending = state.pendingCircuits.at(-1);
+        if (pending) return `Loading ${pending.filename}…`;
+        return state.circuitLoaded ? state.circuitFileTitle : 'Not loaded';
+    }
+
+    function trajectoriesStatusText() {
+        if (state.trajectoriesError) return state.trajectoriesError;
+        if (state.pendingTrajectories) return `Loading ${state.pendingTrajectories}…`;
+        return state.dataLoaded ? state.dataFileTitle : 'Not loaded';
+    }
+
+    function updateStatus() {
+        status.circuit = circuitStatusText();
+        status.trajectories = trajectoriesStatusText();
+        circuitStatus.refresh();
+        trajectoriesStatus.refresh();
+    }
+```
+
+### Parameters
+
+One slider per parameter of the circuit — every entry of `params`, engine settings such as
+`ODE_TIME_STEP` included; each is a number. Parameter changes — from the sliders, or copied by a
+clone — take precedence over the file and are sent to the worker first. Rebuilding the sliders
+removes the previous ones; the list of children is copied before removing, because removing
+while iterating over the live list would skip every other slider.
+
+``` {.javascript #handlers-parameters}
+    function buildParamSliders(params) {
+        [...paramsFolder.children].forEach(c => paramsFolder.remove(c));
+        paramsFolder.disabled = false;
+
+        const overrides = Object.fromEntries(
+            Object.entries(state.paramOverrides).filter(([name]) => name in params));
+        const local = { ...params, ...overrides };
+        Object.entries(overrides).forEach(([paramName, value]) => {
+            sendMessage({ type: 'command:setParam', data: { paramName, value } });
+        });
+
+        Object.keys(local).forEach((paramName) => {
+            const binding = paramsFolder.addBinding(local, paramName, {
+                label: paramName,
+                step: 0.0000001,
+            });
+            binding.on('change', () => {
+                state.paramOverrides[paramName] = local[paramName];
+                sendMessage({ type: 'command:setParam', data: { paramName, value: local[paramName] } });
+            });
+        });
+    }
+```
+
+The saving-frequency slider is created once and updated afterwards, however many trajectory
+files are loaded.
+
+``` {.javascript #handlers-saving}
+    let savingFrequencySlider = null;
+    const freq = { value: state.savingFrequency };
+
+    function buildSavingFrequencySlider() {
+        dataCollectFolder.disabled = false;
+        freq.value = state.savingFrequency;
+        if (savingFrequencySlider) {
+            savingFrequencySlider.refresh();
+            return;
+        }
+        savingFrequencySlider = dataCollectFolder.addBinding(freq, 'value', {
+            label: 'Saving frequency (steps)',
+            step: 1,
+            min: 1,
+        });
+        savingFrequencySlider.on('change', () => {
+            state.savingFrequency = freq.value;
+            sendMessage({ type: 'command:setSavingFrequency', data: { frequency: freq.value } });
+        });
+    }
+```
+
+### Visualisation {#visualisation}
+
+The Visualization tab: show the cells, show the extracellular field of a species as a surface
+(its height and colour scaled by the sliders), show helper axes, and choose a colour and an
+intensity per intracellular species.
+
+A cell's colour is the sum of each species' colour weighted by its concentration times the
+intensity ([how](browser-views.qmd#cell-colours)). What intensity makes a species visible
+depends entirely on the circuit — a strain flag is 0 or 1, a reporter may reach thousands of
+molecules — so the panel cannot choose one for an arbitrary circuit. Each simulation keeps a
+table of colours by species name (`state.bacteriaColors`): what the user chose for a species of
+that name, what a clone copied, or what an [example](#examples) suggested (loading an example
+replaces the table). A species found in the table gets that colour; any other species gets the
+next colour of a palette with intensity 0, invisible until the user raises it. So a circuit of
+one's own starts with invisible cells: raise the intensity of one species to about 1 over the
+concentration it reaches, at which its colour is at full strength.
+
+The tab is cleared before it is rebuilt, so loading a second circuit does not stack a second copy
+of every folder. Selecting the species of the field is handled by the worker, which then
+publishes that species' field.
+
+``` {.javascript #handlers-visualization}
+    function buildVisualizationTab(intSpeciesNames, extSpeciesNames) {
+        vizPage.disabled = false;
+        [...vizPage.children].forEach(c => vizPage.remove(c));
+
+        const vizFolder = vizPage.addFolder({ title: 'Visualization' });
+        vizPage.addBlade({ view: 'separator' });
+        const meshFolder = vizPage.addFolder({ title: 'Mesh rendering' });
+        vizPage.addBlade({ view: 'separator' });
+        const colorPickerFolder = vizPage.addFolder({ title: 'Colour of each species' });
+
+        const visualSettings = {
+            bacteria: true,
+            mesh: false,
+            species: 'null',
+            helperCoordinates: false,
+        };
+        const meshScaleSettings = {
+            meshHeightScale: 60,
+            meshTranslationZ: -2,
+            colorMultiplier: 100,
+        };
+
+        const meshBinding = vizFolder.addBinding(visualSettings, 'mesh', { label: 'Mesh' });
+        meshBinding.on('change', () => {
+            sendMessage({ type: 'command:viz', data: { action: 'setMeshVisible', value: visualSettings.mesh } });
+            selectSpeciesBinding.disabled = !visualSettings.mesh;
+        });
+
+        const selectSpeciesBinding = vizFolder.addBinding(visualSettings, 'species', {
+            label: 'Select Species',
+            options: Object.fromEntries(extSpeciesNames.map((name) => [name, name])),
+        });
+        selectSpeciesBinding.on('change', (ev) => {
+            sendMessage({ type: 'command:selectSpecies', data: { speciesName: ev.value } });
+        });
+        selectSpeciesBinding.disabled = true;
+
+        const bacteriaBinding = vizFolder.addBinding(visualSettings, 'bacteria', { label: 'Bacteria' });
+        bacteriaBinding.on('change', () => {
+            sendMessage({ type: 'command:viz', data: { action: 'setCapsuleVisibility', value: visualSettings.bacteria } });
+        });
+
+        const helperBinding = vizFolder.addBinding(visualSettings, 'helperCoordinates', { label: 'Helper Coordinates' });
+        helperBinding.on('change', () => {
+            sendMessage({ type: 'command:viz', data: { action: 'visibleGridAndAxes', value: visualSettings.helperCoordinates } });
+        });
+
+        const meshHeightBinding = meshFolder.addBinding(meshScaleSettings, 'meshHeightScale', { label: 'Z-Scale mesh', step: 0.1 });
+        const meshOffsetBinding = meshFolder.addBinding(meshScaleSettings, 'meshTranslationZ', { label: 'Mesh offset', step: 0.1 });
+        const colorMultBinding = meshFolder.addBinding(meshScaleSettings, 'colorMultiplier', { label: 'Scale color', step: 0.1 });
+
+        meshHeightBinding.on('change', () => {
+            sendMessage({ type: 'command:viz', data: { action: 'setMeshScale', value: meshScaleSettings.meshHeightScale } });
+        });
+        meshOffsetBinding.on('change', () => {
+            sendMessage({ type: 'command:viz', data: { action: 'translateMesh', value: meshScaleSettings.meshTranslationZ } });
+        });
+        colorMultBinding.on('change', () => {
+            sendMessage({ type: 'command:viz', data: { action: 'setColorMultiplier', value: meshScaleSettings.colorMultiplier } });
+        });
+
+        const palette = [
+            { r: 0, g: 0, b: 255, a: 1, intensity: 0 },
+            { r: 0, g: 255, b: 0, a: 1, intensity: 0 },
+            { r: 255, g: 0, b: 0, a: 1, intensity: 0 },
+            { r: 255, g: 0, b: 255, a: 1, intensity: 0 },
+            { r: 0, g: 255, b: 255, a: 1, intensity: 0 },
+            { r: 255, g: 255, b: 0, a: 1, intensity: 0 },
+        ];
+
+        const colors = {};
+        const recordColor = (name) => { state.bacteriaColors[name] = { ...colors[name] }; };
+        const sendColor = (name) => {
+            sendMessage({ type: 'command:setBacteriaColor', data: { species: name, color: colors[name] } });
+        };
+        intSpeciesNames.forEach((name, i) => {
+            colors[name] = { ...(state.bacteriaColors[name] ?? palette[i % palette.length]) };
+            recordColor(name);
+            sendColor(name);
+
+            const colorBinding = colorPickerFolder.addBinding(colors, name);
+            const intensityBinding = colorPickerFolder.addBinding(colors[name], 'intensity', {
+                label: 'Intensity',
+                step: 0.00001,
+            });
+            const onChange = () => {
+                recordColor(name);
+                sendColor(name);
+            };
+            colorBinding.on('change', onChange);
+            intensityBinding.on('change', onChange);
+        });
+    }
+```
+
+### Utilities
+
+`pickFile` opens the browser's file dialog and reads the chosen file as text; the hidden input
+element it creates is removed again once a file is chosen.
+
+``` {.javascript #handlers-utilities}
+    function pickFile(accept, callback) {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = accept;
+        document.body.appendChild(input);
+        input.onchange = (event) => {
+            const file = event.target.files[0];
+            if (file) {
+                const reader = new FileReader();
+                reader.onload = (e) => callback(e.target.result, file.name);
+                reader.readAsText(file);
+            }
+            document.body.removeChild(input);
+        };
+        input.click();
+    }
+
+    function openDashboard(url, name, features) {
+        const win = window.open(url, name, features);
+        if (win) openWindows.push(win);
+    }
+
+    function closeAllDashboards() {
+        openWindows.forEach(win => { if (!win.closed) win.close(); });
+        openWindows.length = 0;
+    }
+```

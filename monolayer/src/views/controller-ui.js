@@ -1,7 +1,8 @@
 import { Pane } from 'tweakpane';
+import { EXAMPLES } from '../lib/examples.js';
 
 export function createControllerUI(paneDiv, workerName) {
-    const pane = new Pane({title: `Simulation ${workerName}`, container: paneDiv });
+    const pane = new Pane({ title: `Simulation ${workerName}`, container: paneDiv });
     const tab = pane.addTab({
         pages: [
             { title: 'Execution' },
@@ -11,78 +12,41 @@ export function createControllerUI(paneDiv, workerName) {
         ],
     });
 
-
-
-
     const executionPage = tab.pages[0];
 
-    const loadFolder = executionPage.addFolder({ title: 'Simulate from Precomputed Trajectories',
-        expanded: false
-     });
-   
-    const loadEqBtn = loadFolder.addButton({ title: '📂', label: 'Load equations file' });
+    const examplesFolder = executionPage.addFolder({ title: 'Examples', expanded: true });
+    const exampleChoice = { key: EXAMPLES[0].key };
+    examplesFolder.addBinding(exampleChoice, 'key', {
+        label: 'Example',
+        options: Object.fromEntries(EXAMPLES.map((example) => [example.label, example.key])),
+    });
+    const loadExampleBtn = examplesFolder.addButton({ title: '⬇ Load', label: 'Circuit + trajectories' });
 
-    const loadDataBtn = loadFolder.addButton({ title: '📂', label: 'Load trajectory data' });
- 
+    const ownFilesFolder = executionPage.addFolder({ title: 'Your own files', expanded: false });
+    const loadCircuitBtn = ownFilesFolder.addButton({ title: '📂', label: 'Circuit file' });
+    const loadTrajectoriesBtn = ownFilesFolder.addButton({ title: '📂', label: 'Trajectory file' });
+
     executionPage.addBlade({ view: 'separator' });
 
-    const simulationFolder = executionPage.addFolder({ title: 'Generate Trajectories from Scratch' ,
-    expanded: false
+    const status = { circuit: 'Not loaded', trajectories: 'Not loaded' };
+    const circuitStatus = executionPage.addBinding(status, 'circuit', {
+        readonly: true,
+        multiline: true,
+        rows: 3,
+        label: 'Circuit',
     });
-    const loadEqBtnSim = simulationFolder.addButton({ title: '📂', label: 'Load equations file' });
-
-    const loadDataBtnSim = simulationFolder.addButton({ title: '📂', label: 'Load generation rules' });
-
-    const physicsState = { enabled: false };
-    const physicsToggle = simulationFolder.addBinding(physicsState, 'enabled', {
-        label: 'Physics mode',
+    const trajectoriesStatus = executionPage.addBinding(status, 'trajectories', {
+        readonly: true,
+        multiline: true,
+        rows: 3,
+        label: 'Trajectories',
     });
-   
 
     executionPage.addBlade({ view: 'separator' });
-/*    const statusTextState = executionPage.addBlade({
-        view: 'text',
-        readonly: true,
-        parse: (v) => String(v),
-        value: 'No trajectories file loaded',
-    }); */
 
-/*     const statusTextEq = executionPage.addBlade({
-        view: 'text',
-        readonly: true,
-        parse: (v) => String(v),
-        value: 'No equations file loaded',
-    }); */
-
-
-const uiState = {
-    eqStatus: 'Not loaded',
-};
-
-const statusTextEq = executionPage.addBinding(uiState, 'eqStatus', {
-    readonly:true,
-    label:'Equations file'
-});
-
-
-const uiStateTraj = {
-    eqStatus: 'Not loaded',
-};
-
-const statusTextState = executionPage.addBinding(uiStateTraj, 'eqStatus', {
-    readonly:true,
-    label:'Trajectory file'
-});
-
-executionPage.addBlade({ view: 'separator' });
-
-
-
-    const execFolder = executionPage.addFolder({ title: 'Manage Simulation' });
+    const execFolder = executionPage.addFolder({ title: 'Run' });
     execFolder.disabled = true;
-   
-    // Seed of the random draws in the equations file (e.g. initial producer flags);
-    // used at Initialize and Reset, so a run is reproducible from its seed.
+
     const seedState = { seed: 0 };
     const seedBinding = execFolder.addBinding(seedState, 'seed', {
         label: 'Seed', step: 1, min: 0, max: 4294967295, format: (v) => String(Math.round(v)),
@@ -93,9 +57,9 @@ executionPage.addBlade({ view: 'separator' });
     const resetBtn = execFolder.addButton({ title: '↺', label: 'Reset' });
     const stepBtn = execFolder.addButton({ title: '⏭', label: 'Step Forward' });
     const cloneBtn = execFolder.addButton({ title: '⎘', label: 'Clone Simulation' });
-    const dataCollectFolder = executionPage.addFolder({ title: 'Data Collection' });
+
+    const dataCollectFolder = executionPage.addFolder({ title: 'Save frames', expanded: false });
     dataCollectFolder.disabled = true;
-  
     const startSaveBtn = dataCollectFolder.addButton({ title: '💾 Start Saving', label: 'Save state' });
     const stopSaveBtn = dataCollectFolder.addButton({ title: '⏹ Stop Saving', label: 'Save state' });
 
@@ -112,29 +76,32 @@ executionPage.addBlade({ view: 'separator' });
 
     const open3dBtn = dashPage.addButton({ title: '🖥️  3D Scene' });
     const openPlotBtn = dashPage.addButton({ title: '📊  Plot' });
-    const openOverlayBtn = dashPage.addButton({ title: '  Monitor' });
+    const openOverlayBtn = dashPage.addButton({ title: '⏱  Monitor' });
     const openPhasePortraitBtn = dashPage.addButton({ title: '📈  Phase Portrait' });
     dashPage.addBlade({ view: 'separator' });
     const openAllBtn = dashPage.addButton({ title: '🚀  Open All' });
     const closeAllBtn = dashPage.addButton({ title: '🛑  Close All' });
 
     return {
-        pane,
-        tab,
-        executionPage,
-        loadEqBtn,
-        loadEqBtnSim,
-        loadDataBtnSim,
-        statusTextEq,
-        uiState,
-        uiStateTraj,
-        loadDataBtn,
-        statusTextState,
+        exampleChoice,
+        loadExampleBtn,
+        loadCircuitBtn,
+        loadTrajectoriesBtn,
+        status,
+        circuitStatus,
+        trajectoriesStatus,
         execFolder,
+        seedState,
+        seedBinding,
+        newSeedBtn,
         initBtn,
         playBtn,
         resetBtn,
         stepBtn,
+        cloneBtn,
+        dataCollectFolder,
+        startSaveBtn,
+        stopSaveBtn,
         paramsFolder,
         vizPage,
         base,
@@ -145,14 +112,5 @@ executionPage.addBlade({ view: 'separator' });
         openPhasePortraitBtn,
         openAllBtn,
         closeAllBtn,
-        cloneBtn,
-        startSaveBtn,
-        stopSaveBtn,
-        dataCollectFolder,
-        physicsToggle,
-        physicsState,
-        seedState,
-        seedBinding,
-        newSeedBtn,
     };
 }

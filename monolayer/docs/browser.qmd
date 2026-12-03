@@ -1,0 +1,285 @@
+---
+title: "The browser interface"
+subtitle: "`index.html`, `src/main.js`, `styles.css`, `vite.config.mjs`"
+---
+
+The browser interface runs the simulation interactively: load a [circuit](circuits.qmd) and a
+file of cell trajectories, press *Initialize*, and watch the colony and its signals while
+changing parameters as it runs. It drives the same [engine](engine-overview.qmd) as the headless
+[batch runner](batch.qmd) — the batch runner is for many runs and for numbers, the browser for
+watching, exploring and debugging a circuit.
+
+The interface is a control panel and a set of dashboard windows — a 3D view of the colony, a plot
+of the mean concentrations, a monitor of the simulated time, and a phase portrait — that all
+watch the same simulation. The simulation runs in a background thread (a SharedWorker), so the
+page stays responsive however long a frame takes, and a dashboard can be opened, closed and
+reopened without disturbing it.
+
+```{mermaid}
+flowchart LR
+  subgraph controller["Controller window (index.html)"]
+    P["Panel:<br/>files, run, parameters,<br/>visualisation, dashboards"]
+  end
+  subgraph worker["SharedWorker '1' (simulation-worker.js)"]
+    E["engine (src/simulation)<br/>circuit + trajectories<br/>playback loop"]
+  end
+  subgraph dashboards["Dashboard windows (index.html?view=…)"]
+    S[3D scene]
+    PL[Plot]
+    M[Monitor]
+    PP[Phase portrait]
+  end
+  P -- commands --> E
+  E -- answers --> P
+  E -- "published state" --> S & PL & M & PP
+```
+
+The chapters that follow take the three parts in turn: [the worker](browser-worker.qmd) and its
+message protocol, [the controller](browser-controller.qmd) and its panel, and
+[the dashboards](browser-views.qmd). This chapter is the page itself and how to run and build it.
+
+## Running it
+
+From the `monolayer` folder:
+
+```bash
+npm install        # once
+npm run dev        # starts Vite's development server; open the address it prints
+```
+
+The development server reloads the page when a file changes. To build a static copy instead:
+
+```bash
+npm run build      # writes the page to dist/
+npm run preview    # serves dist/ locally, to check the build
+```
+
+`dist/` is a set of static files that any web server can serve, from any path. It cannot be
+opened directly from the disk (`file://`): browsers allow neither module workers nor `fetch` on
+such pages.
+
+## Using it
+
+1. Open the page. Simulation "1" is created for you.
+2. Under **Examples**, choose an example — *Secrete and sense* or *Two signals* — and press
+   **⬇ Load**. This loads the example's circuit file and the demo trajectories (40 frames of a
+   growing colony).
+3. Under **Run**, press **🚀 Initialize**. The simulation starts. **▶/⏸** pauses and resumes,
+   **⏭** advances one frame, **↺** restarts the run with the current seed.
+4. In the **Dashboards** tab, open the **3D Scene**: in the examples, the reporter `G` is yellow
+   and, in *Secrete and sense*, producers are cyan. Scroll to zoom, drag to rotate, right-drag
+   to pan. Open the **Plot** and the **Monitor** too; allow pop-ups for the page if your browser
+   blocks them.
+5. Optionally: change parameters in the **Parameters** tab while it runs; show an extracellular
+   field as a surface in **Visualization** (tick *Mesh*, choose a species, e.g. `S`); save frames
+   under **Save frames** (each saved frame is downloaded as a JSON file, in the format of the
+   batch runner's frame files); **Clone Simulation** to run a second seed side by side.
+
+How long a frame takes depends on the circuit and the colony: on the demo trajectories (about a
+thousand cells), a frame of *Secrete and sense* took about 0.5 s and one of *Two signals*, with
+two diffusing species, about 2 s, measured with the same engine under Node on a development
+machine.
+
+**Your own files.** Under **Your own files** you can load any circuit file (in the format of
+[Circuits](circuits.qmd)) and any trajectory file (in the format of
+[Reading the cell trajectories](engine-trajectories.qmd)). The engine checks a circuit file when
+it is loaded; if something is missing — an engine setting such as `DOUBLING_TIME_MINUTES`, or the
+`diffusion` or `uptake` function of an extracellular species — the panel says so in its status
+line. In a circuit of your own every species starts invisible in the 3D scene: give one an
+intensity in the **Visualization** tab ([why](browser-controller.qmd#visualisation)).
+
+### Requirements
+
+- **A browser with SharedWorker support**: current Chrome, Edge and Firefox, Safari 16 or newer.
+- **WebGL** for the 3D views.
+- **Memory** for the trajectories: a trajectory file is parsed once by the page and every
+  simulation keeps its own packed copy. The demo file is small (2.4 MB); a long file of a large
+  colony takes a few hundred megabytes while it is parsed.
+
+## The same frames as the batch runner {#same-as-batch}
+
+The worker starts a run in the order the batch runner does
+([the worker](browser-worker.qmd#the-run-starts-here)): the circuit file is evaluated with the
+seeded generator, parameter changes are applied, the generator is reseeded with the run's seed,
+the model is created on the same first frame, and the frame duration is computed from the whole
+trajectory file. Saved frames are named and written like the batch runner's (`frame_000260.json`,
+plain `JSON.stringify`). A run in the browser with the same circuit, parameters, seed and
+trajectories as a batch run is therefore meant to produce the same frames, byte for byte, so the
+two can be pooled or compared directly. No automated test covers this: it needs a browser (see
+[Tests](tests.qmd) for what is tested).
+
+## The page {#the-page}
+
+`index.html` loads the stylesheet and one module, `main.js`.
+
+``` {.html file=index.html}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>monolayer</title>
+    <link rel="stylesheet" href="styles.css">
+    <link rel="icon" href="favicon.ico">
+</head>
+<body>
+    <noscript>This page runs the simulation in your browser and needs JavaScript.</noscript>
+    <script type="module" src="src/main.js"></script>
+</body>
+</html>
+```
+
+`main.js` is a router. The same page is the controller or — with `?view=3d`, `plot`, `overlay` or
+`phase-portrait` and `&worker=<name>` — one of the dashboards of simulation `<name>` (simulation
+"1" by default). One page for every window keeps a single entry point to build and serve, and
+lets a dashboard window be opened by address. Each view is loaded on demand with a dynamic
+`import()`, so the controller does not download three.js and a dashboard does not download the
+controller.
+
+``` {.javascript file=src/main.js}
+const params = new URLSearchParams(window.location.search);
+const view = params.get('view');
+const workerName = params.get('worker') || '1';
+
+if (view === '3d') {
+    import('./views/scene-view.js').then(m => m.mountSceneView(workerName));
+} else if (view === 'plot') {
+    import('./views/plot-view.js').then(m => m.mountPlotView(workerName));
+} else if (view === 'overlay') {
+    import('./views/overlay-view.js').then(m => m.mountOverlayView(workerName));
+} else if (view === 'phase-portrait') {
+    import('./views/phase-portrait.js').then(m => m.mountPhasePortraitView(workerName));
+} else {
+    import('./views/controller-view.js').then(m => m.mountControllerView());
+}
+```
+
+The page is black, like a fluorescence image; the dashboards fill their windows; the controller
+shows the introduction and the panel in a readable column. The `--tp-*` variables restyle the
+[Tweakpane](https://tweakpane.github.io/docs/) panel in cyan on dark blue.
+
+``` {.css file=styles.css}
+body, html {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: black;
+}
+
+#plot-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    background: transparent;
+    z-index: 1;
+    overflow: hidden;
+}
+
+#dynamic-text-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    padding: 24px;
+    font-size: 22px;
+    color: white;
+    font-family: monospace;
+    background: black;
+    box-sizing: border-box;
+}
+
+#intro {
+    max-width: 52rem;
+    padding: 12px 16px 0;
+    color: rgb(225, 245, 245);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 16px;
+    line-height: 1.45;
+}
+
+#intro h1 {
+    margin: 0 0 0.4em;
+    font-size: 1.4em;
+}
+
+#intro a {
+    color: hsla(180, 100%, 50%, 1.00);
+}
+
+#pane * {
+    font-size: 19px;
+}
+
+#pane {
+    max-width: 52rem;
+    margin-top: 10px;
+    margin-bottom: 15px;
+    padding: 0 16px;
+}
+
+:root {
+    --tp-base-background-color: hsla(236, 100%, 10%, 0.8);
+    --tp-base-shadow-color: rgb(0, 208, 255);
+    --tp-button-background-color: hsla(180, 100%, 10%, 1.00);
+    --tp-button-background-color-active: rgb(0, 64, 128);
+    --tp-button-background-color-focus: rgb(0, 20, 67);
+    --tp-button-background-color-hover: rgba(0, 77, 77, 1.00);
+    --tp-button-foreground-color: hsla(180, 100%, 50%, 1.00);
+    --tp-container-background-color: rgb(24, 70, 70);
+    --tp-container-background-color-active: hsla(180, 50%, 46%, 1.00);
+    --tp-container-background-color-focus: rgb(22, 30, 30);
+    --tp-container-background-color-hover: rgb(17, 109, 83);
+    --tp-container-foreground-color: rgb(255, 255, 255);
+    --tp-groove-foreground-color: rgb(0, 255, 255);
+    --tp-input-background-color: hsla(180, 100%, 10%, 1.00);
+    --tp-input-background-color-active: rgba(0, 128, 128, 1.00);
+    --tp-input-background-color-focus: rgba(0, 102, 102, 1.00);
+    --tp-input-background-color-hover: rgba(0, 77, 77, 1.00);
+    --tp-input-foreground-color: rgb(255, 255, 255);
+    --tp-label-foreground-color: rgb(255, 255, 255);
+    --tp-monitor-background-color: hsla(180, 100%, 10%, 1.00);
+    --tp-monitor-foreground-color: rgb(255, 255, 255);
+}
+```
+
+## Building {#building}
+
+The page is built with [Vite](https://vite.dev) from the `monolayer` folder, which is also Vite's
+root: `index.html` is the entry, and everything the page imports — `src/`, the example circuits in
+`circuits/`, the demo trajectories in `data/`, the packages in `node_modules/` — lies inside it.
+
+- `base: './'` makes every path in the built page relative, so `dist/` works under any path of a
+  web server, not only at its root.
+- `target: 'es2022'` matches the language the code is written in (optional chaining, `??`,
+  `Array.prototype.at`) and the browsers that support SharedWorkers anyway, so nothing needs to be
+  rewritten for older browsers.
+- The worker is built as an ES module (`worker.format: 'es'`), as `connectToWorker` creates it
+  with `{ type: 'module' }`.
+- three.js alone is about 0.5 MB, more than Vite's default warning limit for a chunk; the limit is
+  raised to 1.5 MB so that a build warns only about something unexpected.
+
+The dependencies are pinned exactly in `package.json` (three.js 0.182.0, Chart.js 4.5.1,
+Tweakpane 4.0.5, Vite 7.3.7, and the engine's `handy-diffusion` 1.1.5) and locked in
+`package-lock.json`, so the page and the batch runner use the same packages
+([Building](building.qmd)).
+
+``` {.javascript file=vite.config.mjs}
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+    base: './',
+    build: {
+        outDir: 'dist',
+        emptyOutDir: true,
+        target: 'es2022',
+        chunkSizeWarningLimit: 1500,
+    },
+    worker: {
+        format: 'es',
+    },
+});
+```

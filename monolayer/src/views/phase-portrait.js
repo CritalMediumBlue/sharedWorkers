@@ -1,4 +1,3 @@
-
 import { connectToWorker } from '../lib/worker-client.js';
 import { THREE, OrbitControls } from '../rendering/vendor.js';
 import { setupStage, createRenderScheduler } from '../rendering/stage.js';
@@ -14,11 +13,10 @@ export function mountPhasePortraitView(workerName) {
     let latestBacteria = null;
     let ready = false;
     let xAxisName = '';
-    let yAxisName = ''; 
+    let yAxisName = '';
     let zAxisName = '';
-    let maxConcentrations; // Track max concentrations for axis scale labels
+    let maxConcentrations;
 
-    // Visualization settings (controlled by controller's Visualization tab)
     let capsuleVisibility = true;
     let helperGridxy = null;
     let helperGridyz = null;
@@ -26,14 +24,10 @@ export function mountPhasePortraitView(workerName) {
     let helperAxes = null;
     let updateScaleLabels = false;
 
-    // Render on demand (see scene-view.js): new data marks the capsules as changed
-    // and requests one frame; camera input and resizes request a redraw.
     let capsulesDirty = false;
     let resizeListening = false;
     const requestRender = createRenderScheduler(renderFrame);
 
-
-    // ── Worker connection ──
     connectToWorker(
         ['state:init', 'state:bacteria', 'state:coloringRule'],
         onMessage,
@@ -44,7 +38,7 @@ export function mountPhasePortraitView(workerName) {
         switch (msg.type) {
             case 'state:init':
                 setupScene(msg.data);
-                resetPCAs(); // reset PCA maxs when a new simulation starts
+                resetPCAs();
                 break;
 
             case 'state:bacteria':
@@ -59,7 +53,6 @@ export function mountPhasePortraitView(workerName) {
         }
     }
 
-    // ── Scene setup (runs once on state:init) ──
     function setupScene(initData) {
         const SCENE     = CONFIG.PHASE_PORTRAIT;
         const BACTERIUM = CONFIG.BACTERIUM;
@@ -67,7 +60,6 @@ export function mountPhasePortraitView(workerName) {
         stage    = setupStage(SCENE, THREE, OrbitControls, stage, null, capsules);
         capsules = setupCapsulePool(stage, BACTERIUM, THREE, capsules);
 
-        // Helpers
         helperAxes = new THREE.AxesHelper(1);
         helperGridxy = new THREE.GridHelper(1, 10, 0xFFFFFF, 0xFFFFFF);
         helperGridxy.position.x = 0.5;
@@ -96,18 +88,15 @@ export function mountPhasePortraitView(workerName) {
         stage.scene.add(helperGridyz);
         stage.scene.add(helperGridxz);
 
-        // Set fog
         stage.scene.fog = new THREE.Fog(SCENE.FOG_COLOR, SCENE.FOG_NEAR, SCENE.FOG_FAR);
 
-        // Apply initial coloring rule
         if (initData.coloringRule) {
             applyColoringRule(initData.coloringRule);
-            xAxisName = initData.speciesNames?.[0] || 'Species 1'; 
+            xAxisName = initData.speciesNames?.[0] || 'Species 1';
             yAxisName = initData.speciesNames?.[1] || 'Species 2';
             zAxisName = initData.speciesNames?.[2] || 'Species 3';
         }
 
-        // Axis name labels — placed just beyond the tip of each axis (axes go 0→1)
         const labelX = createAxisLabel(xAxisName, { x: 1.1, y: 0.05, z: 0.05 });
         const labelY = createAxisLabel(yAxisName, { x: 0.05, y: 1.1, z: 0.05 });
         const labelZ = createAxisLabel(zAxisName, { x: 0.05, y: 0,   z: 1.1  });
@@ -115,7 +104,6 @@ export function mountPhasePortraitView(workerName) {
         stage.scene.add(labelY);
         stage.scene.add(labelZ);
 
-        // Min labels are always 0
         const minLabel = createAxisLabel('0.00', { x: 0, y: 0, z: 0 });
         stage.scene.add(minLabel);
 
@@ -134,13 +122,11 @@ export function mountPhasePortraitView(workerName) {
         Object.entries(rule).forEach(([species, color]) => {
             setBacterialColor(species, color);
         });
-        // Trigger a label refresh on next frame
         updateScaleLabels = true;
         capsulesDirty = true;
         requestRender();
     }
 
-    // ── Rendering (on demand) ──
     function renderFrame() {
         if (!ready) return;
 
@@ -149,7 +135,6 @@ export function mountPhasePortraitView(workerName) {
             const newMaxs = updateCapsulesPCA(latestBacteria, THREE, capsules, capsuleVisibility, CONFIG.PHASE_PORTRAIT.CAPSULE_SCALE);
 
             if (newMaxs) {
-                // Detect if any max value has changed (value comparison)
                 const changed = !maxConcentrations ||
                     newMaxs.some((v, i) => v !== maxConcentrations[i]);
 
@@ -183,13 +168,6 @@ export function mountPhasePortraitView(workerName) {
         stage.scene.add(spriteZ_max);
     }
 
-
-    /**
-     * Creates a billboard text label (Sprite) at the given position.
-     * @param {string} text - The label text to display
-     * @param {{x:number, y:number, z:number}} position - World position for the label
-     * @returns {THREE.Sprite}
-     */
     function createAxisLabel(text, position) {
         const canvas = document.createElement('canvas');
         canvas.width = 256;
@@ -207,7 +185,6 @@ export function mountPhasePortraitView(workerName) {
         const material = new THREE.SpriteMaterial({ map: texture, depthTest: false });
         const sprite = new THREE.Sprite(material);
 
-        // Scale sprite to keep a reasonable aspect ratio in world space
         sprite.scale.set(0.25, 0.0625, 1);
         sprite.position.set(position.x, position.y, position.z);
 

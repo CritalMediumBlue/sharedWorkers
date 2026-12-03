@@ -1,0 +1,279 @@
+---
+title: "Reactions inside a cell"
+subtitle: "`src/simulation/intracellular/cytoplasmUpdater.js`"
+---
+
+This chapter is the other half of the signalling step: what happens inside each cell during a
+reaction half step, and how a cell exchanges molecules with the grids.
+
+Three things happen per cell, in this order. It **loads its state**: inherited from its mother if
+it has just been born, otherwise its own, plus the extracellular concentrations read at its node.
+It **integrates** its circuit's equations over the half step. And, in the first half step only, it
+**couples to the grids**, writing its secretion and its uptake.
+
+The equations themselves are not here. They are in the [circuit file](circuits.qmd), which the
+engine evaluates as data, and this file calls them through the tables of the
+[model state](engine-state.qmd#the-model) without knowing a single species name. The step that
+calls these functions is [the signalling step](engine-signalling.qmd).
+
+``` {.javascript file=src/simulation/intracellular/cytoplasmUpdater.js}
+<<intra-imports>>
+
+<<intra-nan-detector>>
+
+<<intra-coupling>>
+
+<<intra-load>>
+
+<<intra-rk4-buffers>>
+
+<<intra-eval-rates>>
+
+<<intra-rk4>>
+
+<<intra-half-steps>>
+```
+
+## State the step works on
+
+Everything is module-level state owned by `cytoplasmState.js`: the species names, the per-species
+`Map`s from cell id to concentration, the lineage, the parameters, the equation tables, and the
+`variables` object the equations read.
+
+``` {.javascript #intra-imports}
+import {
+    intSpeciesNames,
+    extSpeciesNames,
+    variables,
+    interiorManager,
+    exteriorManager,
+    lineage,
+    parameters,
+    intEquations,
+    extEquations,
+    initialConcentrationForOrphan,
+} from './cytoplasmState.js';
+```
+
+## Catching the first non-finite value
+
+A diverging parameter set shows up as a NaN somewhere deep in a long run, and finding *where* it
+first appeared matters more than stopping. `reportFirstNaN` logs the first non-finite value with its
+full context and lets the run continue, so that the log shows the origin and the saved frames show
+the consequences. The context is passed as a function and only built when a non-finite value is
+actually found, so the check costs one comparison in the normal case, which matters at four
+equation evaluations per species per cell per half step.
+
+``` {.javascript #intra-nan-detector}
+let nanEncountered = false;
+const reportFirstNaN = (value, makeContext) => {
+    if (!Number.isFinite(value) && !nanEncountered) {
+        nanEncountered = true;
+        console.error(`🛑 FIRST NaN/Inf DETECTED\n${JSON.stringify(makeContext(), null, 2)}`);
+    }
+};
+```
+
+## Coupling a cell to the grid
+
+This is where a cell meets the fields, and it is the place to look first when checking the model.
+
+For every extracellular species, the cell's secretion rate comes from the circuit (`eq` of the
+extracellular species, in molecules per unit time). The solver works with concentrations, so it
+is divided by the area of a grid node, $\Delta x^2$, and added to the node's **source**. The cell's
+**sink**, $k/\Delta x^2$ for an uptake constant $k$, was computed once per species for this step by
+[the signalling step](engine-signalling.qmd#preparing-the-grids-for-a-reaction-step) and is added
+to the node's sink. Several cells on one node add up.
+
+What the grid loses through that sink, the cell gains only if its circuit says so: the receiving
+species' equation must carry the matching term
+([the mass-balance rule](circuits.qmd#the-one-rule-that-keeps-mass-balanced)).
+
+The cell's view of each extracellular concentration is taken at the same node it writes to, so a
+cell partly reads back its own depression of the field, and a secreting cell partly reads back its
+own secretion. That self-interaction is real: it is what lets a producer sense itself.
+
+``` {.javascript #intra-coupling}
+function coupleToGrid(id, idx, concentrationsState, cellSinks, dx) {
+    const squareDx = dx * dx;
+    for (let i = 0, n = extSpeciesNames.length; i < n; i++) {
+        const name = extSpeciesNames[i];
+        const field = concentrationsState[name];
+        const secretion = extEquations[name](variables, parameters);
+        reportFirstNaN(secretion, () => ({
+            stage: 'Secretion rate', species: name, secretion, cell: id, node: idx, parameters,
+        }));
+        field.sources[idx] += secretion / squareDx;
+        field.sinks[idx] += cellSinks[name];
+        exteriorManager[name].set(id, field.conc[idx]);
+    }
+}
+```
+
+## Birth, inheritance and the cell's view of the grid
+
+A cell the engine has not seen before takes its mother's concentrations: division is modelled as
+copying, with dilution by growth left to the circuit's equations. If the mother was never
+simulated, the cell starts from the circuit's initial values instead of inheriting an undefined
+(NaN) state, and is [counted](engine-state.qmd#cells-without-a-simulated-parent).
+
+The values are then put into `variables`, where the equations read them. The second loop reads every
+extracellular concentration at the cell's node and checks it. This replaces a scan of the whole grid
+for non-finite values, because a bad grid value can only affect the run through a cell that reads it.
+
+``` {.javascript #intra-load}
+function loadCellState(id, idx, concentrationsState) {
+    for (let i = 0, n = intSpeciesNames.length; i < n; i++) {
+        const name = intSpeciesNames[i];
+        const manager = interiorManager[name];
+        if (!manager.has(id)) {
+            const parent = lineage[id];
+            let inherited = manager.get(parent);
+            if (inherited === undefined) {
+                inherited = initialConcentrationForOrphan(name, id, parent, i === 0);
+            }
+            reportFirstNaN(inherited, () => ({
+                stage: 'Inheritance', species: name, cell: id, parent, value: inherited,
+            }));
+            manager.set(id, inherited);
+        }
+        const value = manager.get(id);
+        reportFirstNaN(value, () => ({ stage: 'Intracellular value', species: name, cell: id, value }));
+        variables.int[name].val = value;
+    }
+
+    for (let i = 0, n = extSpeciesNames.length; i < n; i++) {
+        const name = extSpeciesNames[i];
+        const value = concentrationsState[name].conc[idx];
+        reportFirstNaN(value, () => ({
+            stage: 'Extracellular value read from the grid', species: name, cell: id, node: idx, value,
+        }));
+        exteriorManager[name].set(id, value);
+        variables.ext[name].val = value;
+    }
+}
+```
+
+## Working arrays for RK4
+
+The classical fourth-order Runge–Kutta method costs four evaluations of every intracellular
+equation per step and has a local error of order $h^5$. It runs once per cell per half step,
+about 1750 cells × 2 × 150 half steps in a frame of a full colony, so its stage arrays are allocated
+once and reused for every cell and step, and only reallocated when the number of species changes.
+
+``` {.javascript #intra-rk4-buffers}
+let rk4Size = -1;
+let rk4Y, rk4Stage, rk4K1, rk4K2, rk4K3, rk4K4;
+
+function ensureRK4Buffers(n) {
+    if (n === rk4Size) return;
+    rk4Size = n;
+    rk4Y = new Float64Array(n);
+    rk4Stage = new Float64Array(n);
+    rk4K1 = new Float64Array(n);
+    rk4K2 = new Float64Array(n);
+    rk4K3 = new Float64Array(n);
+    rk4K4 = new Float64Array(n);
+}
+```
+
+## Evaluating the circuit's equations
+
+`evalRates` sets the intracellular values the equations see to `conc`, then writes every species'
+rate into `rates`. All species are evaluated at the same values before any of them is advanced, so
+coupled equations, such as binding between two species, are handled correctly. The extracellular
+values stay at what the cell read from the grid: within a half step the field is frozen.
+
+An equation that returns `null` or `undefined` (typically a missing `return` in a multi-line
+arrow function) stops the run with the cell's state and the parameter names. A non-finite rate is
+only reported (see above).
+
+``` {.javascript #intra-eval-rates}
+function evalRates(conc, rates) {
+    const n = intSpeciesNames.length;
+    for (let i = 0; i < n; i++) variables.int[intSpeciesNames[i]].val = conc[i];
+    for (let i = 0; i < n; i++) {
+        const name = intSpeciesNames[i];
+        const rate = intEquations[name](variables, parameters);
+        if (rate === null || rate === undefined) {
+            throw new Error(`The equation of species ${name} returned ${rate}.\n${JSON.stringify({
+                intracellular: Object.fromEntries(intSpeciesNames.map((s, k) => [s, conc[k]])),
+                extracellular: Object.fromEntries(extSpeciesNames.map((s) => [s, variables.ext[s].val])),
+                parameters: Object.keys(parameters),
+            }, null, 2)}`);
+        }
+        reportFirstNaN(rate, () => ({
+            stage: 'Rate', species: name, rate,
+            concentrations: Object.fromEntries(intSpeciesNames.map((s, k) => [s, conc[k]])), parameters,
+        }));
+        rates[i] = rate;
+    }
+}
+```
+
+## The RK4 step {#the-rk4-step}
+
+A standard four-stage Runge–Kutta step: rates at the start ($k_1$), at the midpoint using $k_1$
+($k_2$) and using $k_2$ ($k_3$), and at the end using $k_3$ ($k_4$), combined as
+$y + \tfrac{h}{6}(k_1 + 2k_2 + 2k_3 + k_4)$ and written back.
+
+With one addition: **negative values are clipped to zero at every stage and at the end.** Without
+it, a fast loss term can drive a species slightly negative within a stage, and a Hill function of a
+negative value with a non-integer exponent is NaN. The clipping is part of the model, not a detail:
+it is why concentrations in the output are never negative, and the
+[regression baselines](tests.qmd#regression-baselines) depend on it.
+
+``` {.javascript #intra-rk4}
+function integrateRK4(id, h) {
+    const n = intSpeciesNames.length;
+    ensureRK4Buffers(n);
+    const y = rk4Y, stage = rk4Stage, k1 = rk4K1, k2 = rk4K2, k3 = rk4K3, k4 = rk4K4;
+
+    for (let i = 0; i < n; i++) y[i] = interiorManager[intSpeciesNames[i]].get(id);
+
+    evalRates(y, k1);
+    for (let i = 0; i < n; i++) stage[i] = Math.max(0, y[i] + (h / 2) * k1[i]);
+    evalRates(stage, k2);
+    for (let i = 0; i < n; i++) stage[i] = Math.max(0, y[i] + (h / 2) * k2[i]);
+    evalRates(stage, k3);
+    for (let i = 0; i < n; i++) stage[i] = Math.max(0, y[i] + h * k3[i]);
+    evalRates(stage, k4);
+
+    for (let i = 0; i < n; i++) {
+        let next = y[i] + (h / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]);
+        reportFirstNaN(next, () => ({
+            stage: 'RK4 step', species: intSpeciesNames[i], cell: id, h, start: y[i],
+            k: [k1[i], k2[i], k3[i], k4[i]],
+        }));
+        if (next < 0) next = 0;
+        interiorManager[intSpeciesNames[i]].set(id, next);
+        variables.int[intSpeciesNames[i]].val = next;
+    }
+}
+```
+
+## The two half steps
+
+**First half step: load, react, then write to the grids.** The order within a cell is load,
+integrate, couple, so the secretion written to the grid reflects the cell's state *after* the half
+step, which is what makes the split symmetric.
+
+**Second half step: load and react.** No grid writing: the fields have just been advanced, so the
+cell only reads them back and reacts for the second half of the step.
+
+``` {.javascript #intra-half-steps}
+export const reactionHalfStepWithCoupling = (positionMap, h, concentrationsState, cellSinks, dx) => {
+    for (const [id, idx] of positionMap) {
+        loadCellState(id, idx, concentrationsState);
+        integrateRK4(id, h);
+        coupleToGrid(id, idx, concentrationsState, cellSinks, dx);
+    }
+};
+
+export const reactionHalfStep = (positionMap, h, concentrationsState) => {
+    for (const [id, idx] of positionMap) {
+        loadCellState(id, idx, concentrationsState);
+        integrateRK4(id, h);
+    }
+};
+```

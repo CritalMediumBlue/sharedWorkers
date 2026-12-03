@@ -1,16 +1,3 @@
-/**
- * equations.js — Loading equations files with a seeded random number generator.
- *
- * Equations files assign `window.vars` and `window.params` and may call
- * `Math.random()` (e.g. to draw the initial producer/receiver flag). They are
- * evaluated with a `Math` object whose `random` is seeded, so that a simulation
- * is reproducible from its seed without editing any equations file.
- *
- * Shared by the SharedWorker (simulation-worker.js) and the headless batch
- * runner (scripts/batch.mjs).
- */
-
-/** mulberry32: a small, fast 32-bit seeded PRNG returning numbers in [0, 1). */
 const mulberry32 = (seed) => {
     let state = seed >>> 0;
     return () => {
@@ -22,19 +9,8 @@ const mulberry32 = (seed) => {
     };
 };
 
-/** A random 32-bit seed, for new simulations and replicates. */
 export const randomSeed = () => Math.floor(Math.random() * 4294967296);
 
-/**
- * Create a `Math` replacement whose `random()` is seeded.
- *
- * The same object is handed to the equations file once, when it is evaluated;
- * `reseed(seed)` restarts its sequence, so re-initialising a simulation with
- * the same seed reproduces the same random draws.
- *
- * @param {number} seed
- * @returns {{ math: object, reseed: (seed: number) => void }}
- */
 export function createSeededMath(seed = randomSeed()) {
     let random = mulberry32(seed);
     const math = Object.create(null);
@@ -46,18 +22,54 @@ export function createSeededMath(seed = randomSeed()) {
     };
 }
 
-/**
- * Evaluate the text of an equations file.
- *
- * @param {string} text - Source of the equations file (assigns window.vars and window.params).
- * @param {object} math - The (seeded) Math object visible to the file as `Math`.
- * @returns {{ vars: object, params: object }}
- */
+export const ENGINE_SETTINGS = ['TIME_SCALE_SECONDS', 'ODE_TIME_STEP', 'ADI_TIME_STEP', 'DOUBLING_TIME_MINUTES'];
+export const OPTIONAL_ENGINE_SETTINGS = ['DIFFUSION_STEADY_TOLERANCE'];
+
+const isFunction = (f) => typeof f === 'function';
+
+export function validateSpecies(vars) {
+    const problems = [];
+    for (const compartment of ['int', 'ext']) {
+        if (!vars?.[compartment] || typeof vars[compartment] !== 'object') {
+            problems.push(`vars.${compartment} must be an object of species`);
+        }
+    }
+    if (problems.length === 0) {
+        for (const [name, species] of Object.entries(vars.int)) {
+            for (const field of ['val', 'eq']) {
+                if (!isFunction(species?.[field])) problems.push(`vars.int.${name}.${field} must be a function`);
+            }
+        }
+        for (const [name, species] of Object.entries(vars.ext)) {
+            for (const field of ['val', 'eq', 'diffusion', 'uptake']) {
+                if (!isFunction(species?.[field])) problems.push(`vars.ext.${name}.${field} must be a function`);
+            }
+            if (species?.decay !== undefined && !isFunction(species.decay)) {
+                problems.push(`vars.ext.${name}.decay must be a function when given`);
+            }
+        }
+    }
+    if (problems.length) throw new Error(`Invalid circuit:\n  ${problems.join('\n  ')}`);
+}
+
+export function validateCircuit(vars, params) {
+    validateSpecies(vars);
+    const problems = [];
+    for (const [name, value] of Object.entries(params)) {
+        if (!Number.isFinite(value)) problems.push(`params.${name} must be a finite number (got ${JSON.stringify(value)})`);
+    }
+    for (const name of ENGINE_SETTINGS) {
+        if (!(params[name] > 0)) problems.push(`params.${name} must be a positive number (got ${params[name]})`);
+    }
+    if (problems.length) throw new Error(`Invalid circuit:\n  ${problems.join('\n  ')}`);
+}
+
 export function evaluateEquations(text, math) {
     const _window = {};
     new Function('window', 'Math', text)(_window, math);
     if (!_window.vars || !_window.params) {
-        throw new Error('The equations file must define window.vars and window.params.');
+        throw new Error('The circuit file must define window.vars and window.params.');
     }
+    validateCircuit(_window.vars, _window.params);
     return { vars: _window.vars, params: _window.params };
 }

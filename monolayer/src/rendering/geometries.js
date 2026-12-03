@@ -1,45 +1,33 @@
-/**
- * @module geometries
- * @description Handles the creation and management of geometries and related visual aspects
- * for bacteria representation in the 3D scene.
- */
-
 const coloringRule = {};
 
 export const setBacterialColor = (species, color) => {
     coloringRule[species] = color;
 };
 
-// Colour channel 0–255 as three.js parses it from a CSS rgb() string:
-// rounded to an integer and capped at 255 (and at 0 below)
 const channel = (value) => Math.min(255, Math.max(0, Math.round(value))) / 255;
 
-// Scratch values reused for every cell, so that colouring allocates nothing
-const rgba = { r: 0, g: 0, b: 0, alpha: 0 };
+const rgba = { r: 0, g: 0, b: 0, opacity: 0 };
 
-const getColor = (cytoplasmicconcentrations) => {
-    let newRed = 0;
-    let newGreen = 0;
-    let newBlue = 0;
-    let newAlpha = 0;
-    for (const species in cytoplasmicconcentrations) {
+const getColor = (cytoplasmConcentrations) => {
+    let red = 0;
+    let green = 0;
+    let blue = 0;
+    let opacity = 0;
+    for (const species in cytoplasmConcentrations) {
         const rule = coloringRule[species];
-        const weight = cytoplasmicconcentrations[species] * rule.intensity;
-        newRed   += rule.r * weight;
-        newGreen += rule.g * weight;
-        newBlue  += rule.b * weight;
-        newAlpha += rule.a * weight;
+        const weight = cytoplasmConcentrations[species] * rule.intensity;
+        red     += rule.r * weight;
+        green   += rule.g * weight;
+        blue    += rule.b * weight;
+        opacity += rule.a * weight;
     }
-    rgba.r = channel(newRed);
-    rgba.g = channel(newGreen);
-    rgba.b = channel(newBlue);
-    rgba.alpha = newAlpha / 2;
+    rgba.r = channel(red);
+    rgba.g = channel(green);
+    rgba.b = channel(blue);
+    rgba.opacity = opacity / 2;
     return rgba;
 };
 
-/**
- * Populates geometry caches for different capsule lengths to avoid recreating geometries
- */
 export function populateMapCaches(BACTERIUM, THREE, capsuleGeometryCache, edgesGeometryCache) {
     const capSeg    = BACTERIUM.CAP_SEGMENTS;
     const radialSeg = BACTERIUM.RADIAL_SEGMENTS;
@@ -60,14 +48,10 @@ export function populateMapCaches(BACTERIUM, THREE, capsuleGeometryCache, edgesG
     }
 }
 
-/**
- * Updates the color of a capsule based on cytoplasm concentrations
- */
 export function updateCapsuleColor(capsule, THREE, cytoplasmConcentrations) {
-    const { r, g, b, alpha } = getColor(cytoplasmConcentrations);
-    // Same colour as parsing `rgb(…)` (sRGB input), without building and parsing a string
+    const { r, g, b, opacity } = getColor(cytoplasmConcentrations);
     capsule.material.color.setRGB(r, g, b, THREE.SRGBColorSpace);
-    capsule.material.opacity = alpha;
+    capsule.material.opacity = opacity;
     capsule.children[0].material.color.copy(capsule.material.color).multiplyScalar(0.1);
     capsule.renderOrder = 0;
 }

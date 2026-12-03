@@ -1,0 +1,82 @@
+project:
+  type: website
+  output-dir: _site
+  render:
+    - "*.qmd"
+
+website:
+  title: "monolayer"
+  description: "Signalling circuits in a growing bacterial monolayer: an agent-based simulator for any circuit, written as a literate program."
+  repo-url: https://github.com/CritalMediumBlue/sharedWorkers
+  repo-subdir: monolayer/docs
+  repo-branch: main
+  repo-actions: [source]
+  page-navigation: true
+  search: true
+  navbar:
+    left:
+      - href: index.qmd
+        text: Overview
+      - href: circuits.qmd
+        text: Writing a circuit
+      - href: batch.qmd
+        text: Running simulations
+    right:
+      - icon: github
+        href: https://github.com/CritalMediumBlue/sharedWorkers
+        aria-label: GitHub
+  sidebar:
+    style: docked
+    contents:
+      - index.qmd
+      - section: "Writing a circuit"
+        contents:
+          - circuits.qmd
+      - section: "The engine"
+        contents:
+          - engine-overview.qmd
+          - engine-trajectories.qmd
+          - engine-state.qmd
+          - engine-signalling.qmd
+          - engine-intracellular.qmd
+      - section: "Running simulations"
+        contents:
+          - batch.qmd
+          - browser.qmd
+          - browser-worker.qmd
+          - browser-controller.qmd
+          - browser-views.qmd
+      - section: "Checking the code"
+        contents:
+          - tests.qmd
+          - building.qmd
+  page-footer:
+    left: "monolayer · MIT license"
+    right: "Written as a literate program with [Quarto](https://quarto.org) and [Entangled](https://entangled.github.io)"
+
+filters:
+  - path: filters/literate.lua
+    at: pre-ast
+
+format:
+  html:
+    theme:
+      light: [cosmo, styles.scss]
+      dark: [darkly, styles.scss]
+    highlight-style:
+      light: github
+      dark: github-dark
+    code-copy: true
+    code-overflow: scroll
+    toc: true
+    toc-depth: 3
+    toc-title: "On this page"
+    html-math-method: katex
+    mermaid:
+      theme: neutral
+    include-in-header:
+      text: |
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+    include-after-body: assets/literate.html
