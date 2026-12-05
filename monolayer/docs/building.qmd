@@ -1,6 +1,6 @@
 ---
 title: "How this site is built"
-subtitle: "`tools/tangle.sh`, `.github/workflows/ci.yml`, `docs/filters/literate.lua`, `docs/assets/literate.html`, `docs/styles.scss`"
+subtitle: "`tools/tangle.sh`, `docs/filters/literate.lua`, `docs/assets/literate.html`, `docs/styles.scss`"
 ---
 
 The program is written in these pages. The `.qmd` files under `docs/` are the source; the code
@@ -85,10 +85,13 @@ job, in the order in which failures are cheapest to understand:
    from the machine that recorded them;
 5. build the browser interface.
 
-The workflow file lives at the top of the repository, outside `monolayer/`, because GitHub only
-reads workflows from there.
+The workflow file, `.github/workflows/ci.yml`, is the one file of the program that is **not**
+generated from these pages. GitHub only reads workflows from the top of the repository, outside
+`monolayer/`, and Entangled only writes inside the folder it runs in: it stops with an error on a
+target such as `../.github/workflows/ci.yml`. So the file is kept by hand, and what follows is a
+copy of it. Change both together.
 
-``` {.yaml file=../.github/workflows/ci.yml}
+```yaml
 name: monolayer
 
 on:
@@ -105,8 +108,8 @@ jobs:
       run:
         working-directory: monolayer
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
       - run: npm ci
@@ -114,7 +117,7 @@ jobs:
       - name: Unit and contract tests
         run: npm test
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: pip install entangled-cli==2.4.0
