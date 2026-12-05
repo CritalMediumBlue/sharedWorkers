@@ -1,0 +1,632 @@
+---
+title: "The simulation worker"
+subtitle: "`src/simulation-worker.js`, `src/lib/worker-client.js`"
+---
+
+In the browser, a simulation is a **SharedWorker**: a background thread that owns the whole
+simulation — the circuit, the trajectories, the model, the playback loop — and that every window
+of the interface talks to by messages. The [controller](browser-controller.qmd) sends commands;
+the [dashboards](browser-views.qmd) (3D scene, plot, monitor, phase portrait) subscribe to the
+state they draw.
+
+Why a *shared* worker rather than a plain one? A dashboard is a window of its own, and a plain
+worker belongs to the one window that created it. A SharedWorker belongs to its name: every
+window of the same origin that asks for the SharedWorker named "1" gets the same thread. So all
+the windows see one and the same simulation, a dashboard can be closed and reopened mid-run
+without disturbing it, and the engine never runs on a thread that draws.
+
+The worker runs exactly the [engine](engine-overview.qmd) the [batch runner](batch.qmd) runs: it
+imports the modules from `src/simulation/` directly, so there is no second copy to drift.
+
+```{mermaid}
+sequenceDiagram
+  participant C as Controller window
+  participant W as SharedWorker "1"
+  participant D as Dashboard windows
+  C->>W: command:loadCircuit
+  W-->>C: circuit:loaded (or circuit:failed)
+  C->>W: command:loadTrajectories
+  W-->>C: trajectories:loaded
+  C->>W: command:setSeed, command:setParam, command:init
+  W-->>D: state:init
+  loop every tick
+    W->>W: one frame of the engine
+    W-->>D: state:bacteria, state:concentrations, state:overlay, state:histories
+  end
+  W-->>C: state:save (when saving)
+  W-->>D: state:finished (last frame)
+```
+
+## Overview
+
+``` {.javascript file=src/lib/worker-client.js}
+<<client-connect>>
+
+<<client-probe>>
+```
+
+``` {.javascript file=src/simulation-worker.js}
+<<sw-engine-imports>>
+
+<<sw-publish>>
+
+<<sw-state>>
+
+<<sw-seed>>
+
+<<sw-helpers>>
+
+<<sw-init>>
+
+<<sw-single-step>>
+
+<<sw-save>>
+
+<<sw-publish-all>>
+
+<<sw-tick>>
+
+<<sw-loop>>
+
+<<sw-onconnect>>
+```
+
+## Talking to a worker
+
+`connectToWorker` is what every window calls: it creates (or joins) the SharedWorker of the
+given name — the module `simulation-worker.js`, loaded as an ES module — starts its message port,
+forwards every incoming message to the window's handler, and subscribes to the topics the window
+wants. It returns a `send` function for commands.
+
+The `new URL('../simulation-worker.js', import.meta.url)` form is the one Vite recognises: in
+development it serves the worker as a module, and in a build it bundles the worker, with the
+engine, into a file of its own.
+
+``` {.javascript #client-connect}
+export function connectToWorker(topics, onMessage, name) {
+    const worker = new SharedWorker(
+        new URL('../simulation-worker.js', import.meta.url),
+        { type: 'module', name },
+    );
+    const port = worker.port;
+
+    port.onmessage = (event) => onMessage(event.data);
+    port.start();
+
+    const send = (msg) => port.postMessage(msg);
+    send({ type: 'subscribe', data: { topics } });
+
+    return { send };
+}
+```
+
+`probeWorker` asks whether the simulation of a given name is still unused. Connecting creates the
+worker if it does not exist yet; the probe sends `command:hello`, waits for the answer
+(`fresh`, and the worker's current seed), then disconnects and closes its port. The controller
+uses it to avoid taking over a simulation that another window is running.
+
+``` {.javascript #client-probe}
+export function probeWorker(name) {
+    return new Promise((resolve) => {
+        const worker = new SharedWorker(
+            new URL('../simulation-worker.js', import.meta.url),
+            { type: 'module', name },
+        );
+        const port = worker.port;
+        port.onmessage = (event) => {
+            if (event.data.type !== 'state:hello') return;
+            port.postMessage({ type: 'command:disconnect' });
+            port.close();
+            resolve(event.data.data);
+        };
+        port.start();
+        port.postMessage({ type: 'command:hello' });
+    });
+}
+```
+
+## The worker
+
+### The engine, and publishing state
+
+The worker imports the engine modules it drives: the simulation manager, the playback and
+history state, the packed trajectories, the seeded circuit loader, and the configuration.
+
+``` {.javascript #sw-engine-imports}
+import { createBacteriumSystem, updateSimulation, setParamFromGUI, getGlobalSpeciesConcentrations } from './simulation/simulationManager.js';
+import { createStates, createHistories, createConstants, updateHistories, getHistories, resetHistories, doublingTimeMinutes } from './simulation/stateManager.js';
+import { frameCells, frameCount } from './simulation/trajectories.js';
+import { createSeededMath, evaluateEquations, randomSeed } from './simulation/equations.js';
+import { CONFIG } from './config.js';
+```
+
+Every connected port has a set of topics. `publish` sends a payload to every port subscribed to
+its topic, and forgets a port whose window has gone away (posting to it throws).
+
+``` {.javascript #sw-publish}
+const portSubscriptions = new Map();
+
+function publish(topic, payload) {
+    for (const [port, topics] of portSubscriptions) {
+        if (topics.has(topic)) {
+            try {
+                port.postMessage({ type: topic, data: payload });
+            } catch {
+                portSubscriptions.delete(port);
+            }
+        }
+    }
+}
+```
+
+### State {#state}
+
+The worker's state, in three groups:
+
+- **the run**: the playback `session` and the run's `constants` (number of frames, frame
+  duration), the packed `trajectories` of the run, the latest cells (`bacteriaDataUpdated`, the
+  engine's name for them), fields (`concentrations`) and `histories`, and the number of steps
+  done;
+- **what was loaded**: the evaluated circuit (`vars`, `params`) and the packed trajectories
+  received but not necessarily initialised yet (`loadedTrajectories`) — every *Initialize* and
+  *Reset* starts from these;
+- **what the windows want**: the extracellular species whose field the dashboards show, the
+  colour of every species, the timer, and the saving settings.
+
+**Saving is off by default.** Saving a frame makes the browser download a file; with saving on
+by default, a page would start downloading a file every 40 steps the moment a simulation
+started.
+
+``` {.javascript #sw-state}
+let session = null;
+let constants = null;
+let trajectories = null;
+let histories = null;
+let bacteriaDataUpdated = null;
+let concentrations = null;
+let stepCount = 0;
+
+let vars = null;
+let params = null;
+let loadedTrajectories = null;
+
+let selectedSpecies = null;
+let coloringRule = {};
+let intervalId = null;
+let savingEnabled = false;
+let savingFrequency = 40;
+```
+
+### The seed
+
+The circuit file is evaluated with a seeded `Math`
+([Model state](engine-state.qmd#a-seeded-random-number-generator)), so that its random draws — a
+cell's strain, a random initial value — are reproducible from a seed. The worker starts with a
+random seed; the controller replaces it with the seed shown in its panel before anything is
+initialised.
+
+``` {.javascript #sw-seed}
+let seed = randomSeed();
+const seededMath = createSeededMath(seed);
+```
+
+### Helpers
+
+The loop ticks every 16 ms (about 60 times a second, like `requestAnimationFrame`). A frame of
+the engine usually takes longer than that, so in practice the loop runs one frame after the other
+as fast as the engine allows, and the 16 ms only matter for very small colonies.
+
+Every intracellular species starts out black (`DEFAULT_COLOR`) until the controller sends the
+colours of its Visualization tab. `buildInitPayload` is what a dashboard needs to set itself up:
+the names of the species and their colours. The circuit's `vars` themselves cannot be sent — they
+contain functions, and functions cannot be copied between threads.
+
+``` {.javascript #sw-helpers}
+const TICK_MS = 16;
+
+const DEFAULT_COLOR = { r: 0, g: 0, b: 0, a: 1, intensity: 1 };
+
+function buildInitPayload() {
+    return {
+        speciesNames: Object.keys(vars.int),
+        extSpeciesNames: Object.keys(vars.ext),
+        coloringRule: { ...coloringRule },
+    };
+}
+```
+
+### The run starts here {#the-run-starts-here}
+
+`init` follows the [batch runner](batch.qmd) step for step, so that a run in the browser and a
+batch run with the same circuit, parameters, seed and trajectories compute the same frames:
+
+1. the circuit file was evaluated, with the seeded `Math`, when it was loaded;
+2. any parameter changes were applied to `params` (`command:setParam`) before this point;
+3. the generator is reseeded with the run's seed;
+4. the model is created on the **first frame of the run**: `session.currentTimeStep` starts at 1
+   ([Model state](engine-state.qmd)), the same frame at which the batch runner starts
+   ([why 1](engine-trajectories.qmd#frame-numbering)) — this is when the circuit's initial values
+   are drawn for every first-frame cell;
+5. the frame duration is the doubling time over the mean cell lifetime of the **whole**
+   trajectory file ([why](engine-trajectories.qmd)).
+
+The run lasts as many frames as the file has. `init` starts the simulation playing right away.
+
+``` {.javascript #sw-init}
+function init(packedTrajectories) {
+    stopLoop();
+
+    trajectories = packedTrajectories;
+    ({ session } = createStates());
+    seededMath.reseed(seed);
+
+    createBacteriumSystem(
+        CONFIG, vars, params,
+        frameCells(trajectories, session.currentTimeStep),
+        trajectories.lineage,
+    );
+
+    constants = createConstants();
+    createHistories(Object.keys(vars.int).length);
+    constants.numberOfTimeSteps = frameCount(trajectories);
+    constants.fromStepToMinutes = frameDuration();
+    Object.freeze(constants);
+
+    resetHistories();
+    stepCount = 0;
+
+    publish('state:init', buildInitPayload());
+
+    session.play = true;
+    startLoop();
+}
+
+function frameDuration() {
+    return doublingTimeMinutes(params) / trajectories.averageLifetime;
+}
+```
+
+### One frame
+
+`singleStep` advances the engine by one frame — the cells of frame `currentTimeStep` — then
+records the mean of every species for the plot. After $k$ steps the state is that of the batch
+runner's frame $k$.
+
+``` {.javascript #sw-single-step}
+function singleStep() {
+    if (!session || !trajectories) return;
+    if (session.currentTimeStep >= constants.numberOfTimeSteps) return;
+
+    const currentBacteria = frameCells(trajectories, session.currentTimeStep);
+    ({ bacteriaDataUpdated, concentrations } =
+        updateSimulation(currentBacteria, constants.fromStepToMinutes, params));
+
+    updateHistories(getGlobalSpeciesConcentrations(bacteriaDataUpdated).mean);
+    histories = getHistories();
+    session.currentTimeStep++;
+    stepCount++;
+
+    if (savingEnabled && stepCount % savingFrequency === 0) {
+        saveFrame();
+    }
+}
+```
+
+### Saving a frame
+
+When saving is on, every `savingFrequency`-th step publishes the frame to the controller, which
+turns it into a download. The file is named after the frame, like the batch runner's files
+(`frame_000260.json`), and the controller writes it with the same `JSON.stringify` as the batch
+runner, so a frame saved in the browser and the batch runner's file of the same frame can be
+compared byte for byte.
+
+``` {.javascript #sw-save}
+function saveFrame() {
+    publish('state:save', {
+        frame: stepCount,
+        filename: `frame_${String(stepCount).padStart(6, '0')}.json`,
+        data: bacteriaDataUpdated,
+    });
+}
+```
+
+### Publishing state to the dashboards
+
+`publishAllState` sends what the dashboards draw: the cells, the field of the selected species,
+the time and the histories. The field is copied (`slice`) because the engine keeps writing into
+its own array; posting copies it anyway, and copying first makes sure the copy is of this frame.
+
+``` {.javascript #sw-publish-all}
+function publishAllState() {
+    publish('state:bacteria', bacteriaDataUpdated);
+
+    if (selectedSpecies && concentrations?.[selectedSpecies]) {
+        publish('state:concentrations', {
+            species: selectedSpecies,
+            conc: concentrations[selectedSpecies].conc.slice(),
+        });
+    }
+
+    publish('state:overlay', {
+        currentTimeStep: session.currentTimeStep,
+        numberOfTimeSteps: constants.numberOfTimeSteps,
+        fromStepToMinutes: constants.fromStepToMinutes,
+    });
+
+    publish('state:histories', histories);
+}
+```
+
+`tick` is the playback loop: one step, and every second step the state, to spare the dashboards
+(each message is copied into every subscribed window). When the last frame is reached it
+publishes `state:finished` and stops.
+
+``` {.javascript #sw-tick}
+function tick() {
+    if (!session || !session.play) return;
+
+    singleStep();
+
+    if (stepCount % 2 === 0) {
+        publishAllState();
+    }
+
+    if (session.currentTimeStep >= constants.numberOfTimeSteps) {
+        publish('state:finished', {});
+        session.play = false;
+        stopLoop();
+    }
+}
+```
+
+``` {.javascript #sw-loop}
+function startLoop() {
+    if (intervalId) clearInterval(intervalId);
+    intervalId = setInterval(tick, TICK_MS);
+}
+
+function stopLoop() {
+    if (intervalId) {
+        clearInterval(intervalId);
+        intervalId = null;
+    }
+}
+```
+
+## The message protocol
+
+Every window that connects gets a port with its own set of topics. The worker **answers**
+commands on the port that sent them (only that window needs to know that its file was loaded),
+and **publishes** state on topics, to every window subscribed to them.
+
+| Message (window → worker) | Effect |
+|---|---|
+| `subscribe`, `unsubscribe` | add or remove topics of this port; a window that subscribes to `state:init` late (a dashboard opened mid-run) gets the current setup at once |
+| `command:hello` | answers `state:hello` with `{ fresh, seed }` (used by `probeWorker`) |
+| `command:disconnect` | forget this port |
+| `command:loadCircuit` | evaluate a circuit file with the seeded `Math`; answers `circuit:loaded` (species, parameters, file name) or `circuit:failed` (a readable message) |
+| `command:loadTrajectories` | keep packed trajectories for the next `init`; answers `trajectories:loaded` |
+| `command:setSeed` | seed for the next `init` / `reset` |
+| `command:init`, `command:reset` | start a run (reset keeps the play/pause state) |
+| `command:start`, `command:pause`, `command:toggle`, `command:stepForward` | playback |
+| `command:setParam` | change a parameter of the model and of the loaded circuit; a change of `TIME_SCALE_SECONDS` or `DOUBLING_TIME_MINUTES` also changes the frame duration |
+| `command:selectSpecies`, `command:setBacteriaColor`, `command:viz` | what the dashboards show |
+| `command:setSaving`, `command:setSavingFrequency` | saving frames |
+| `command:terminate` | end the worker (sent by the window that created it, when it closes) |
+
+| Topic (worker → windows) | Payload |
+|---|---|
+| `state:init` | species and colours — a new run |
+| `state:bacteria` | the cells of the latest frame with their concentrations |
+| `state:concentrations` | the field of the selected extracellular species |
+| `state:overlay` | current frame, number of frames, frame duration |
+| `state:histories` | mean concentration of every species over the run |
+| `state:coloringRule`, `state:viz` | colours and visualisation settings |
+| `state:save` | a frame to download |
+| `state:finished` | the run reached its last frame |
+
+``` {.javascript #sw-onconnect}
+self.onconnect = (e) => {
+    const port = e.ports[0];
+    const topics = new Set();
+    portSubscriptions.set(port, topics);
+
+    port.onmessage = (event) => {
+        const { type, data } = event.data;
+
+        switch (type) {
+<<sw-cases-connection>>
+<<sw-cases-files>>
+<<sw-cases-run>>
+<<sw-cases-view>>
+        }
+    };
+
+    port.start();
+};
+```
+
+### Connections
+
+A worker is *fresh* while nothing has been loaded or run in it; `probeWorker` relies on this to
+tell an unused name from a simulation that another window is running.
+
+``` {.javascript #sw-cases-connection}
+            case 'subscribe':
+                (data.topics || []).forEach(t => topics.add(t));
+                if (topics.has('state:init') && session && vars) {
+                    port.postMessage({ type: 'state:init', data: buildInitPayload() });
+                }
+                break;
+
+            case 'unsubscribe':
+                (data.topics || []).forEach(t => topics.delete(t));
+                break;
+
+            case 'command:hello':
+                port.postMessage({
+                    type: 'state:hello',
+                    data: { fresh: vars === null && session === null, seed },
+                });
+                break;
+
+            case 'command:disconnect':
+                portSubscriptions.delete(port);
+                break;
+
+```
+
+### Loading files
+
+A circuit file is evaluated with the seeded `Math` by the engine's `evaluateEquations`, which
+also checks it: the engine settings it must define (`TIME_SCALE_SECONDS`, `ODE_TIME_STEP`,
+`ADI_TIME_STEP`, `DOUBLING_TIME_MINUTES`) and, for every extracellular species, its `diffusion`
+and `uptake` functions ([Circuits](circuits.qmd)). If evaluation throws — a syntax error, or a
+check that fails — the worker answers `circuit:failed` with the file name and the engine's
+message, which the controller shows in its status line. The previous circuit, if any, stays
+loaded: the destructuring assignment only happens once `evaluateEquations` has returned.
+
+On success every intracellular species gets the default colour and the controller receives the
+species and the parameters — copied, so that the controller's sliders cannot change the worker's
+objects. Trajectories arrive already parsed and packed by the controller
+([Reading the cell trajectories](engine-trajectories.qmd)).
+
+``` {.javascript #sw-cases-files}
+            case 'command:loadCircuit': {
+                const fileTitle = data.filename || 'circuit.js';
+                try {
+                    ({ vars, params } = evaluateEquations(data.text, seededMath.math));
+                } catch (err) {
+                    port.postMessage({
+                        type: 'circuit:failed',
+                        data: { fileTitle, message: `Could not load ${fileTitle}: ${err.message}` },
+                    });
+                    break;
+                }
+
+                Object.keys(vars.int).forEach((name) => {
+                    coloringRule[name] = { ...DEFAULT_COLOR };
+                });
+
+                port.postMessage({
+                    type: 'circuit:loaded',
+                    data: {
+                        params: { ...params },
+                        intSpeciesNames: Object.keys(vars.int),
+                        extSpeciesNames: Object.keys(vars.ext),
+                        fileTitle,
+                    },
+                });
+                break;
+            }
+
+            case 'command:loadTrajectories':
+                loadedTrajectories = data.trajectories;
+                port.postMessage({
+                    type: 'trajectories:loaded',
+                    data: { timeSteps: frameCount(loadedTrajectories), fileTitle: loadedTrajectories.fileTitle },
+                });
+                break;
+
+            case 'command:setSeed':
+                seed = data.seed >>> 0;
+                break;
+
+```
+
+### Running
+
+`command:setParam` changes the parameter both in the running model (through the engine's
+[`setParamFromGUI`](engine-overview.qmd#the-simulation-manager), which also forgets a converged
+field) and in `params`, so that it survives the next *Initialize* or *Reset*. A parameter changed
+before *Initialize* therefore reaches the model before it is created — where the batch runner
+applies a run's overrides. Two parameters also set the frame duration, which is recomputed when
+either changes: `TIME_SCALE_SECONDS` (the time unit of the circuit) and `DOUBLING_TIME_MINUTES`.
+
+``` {.javascript #sw-cases-run}
+            case 'command:init':
+                if (loadedTrajectories && vars && params) {
+                    init(loadedTrajectories);
+                }
+                break;
+
+            case 'command:start':
+                if (session) {
+                    session.play = true;
+                    if (!intervalId) startLoop();
+                }
+                break;
+
+            case 'command:pause':
+                if (session) session.play = false;
+                break;
+
+            case 'command:toggle':
+                if (session) {
+                    session.play = !session.play;
+                    if (session.play && !intervalId) startLoop();
+                }
+                break;
+
+            case 'command:reset':
+                if (loadedTrajectories && vars && params) {
+                    const wasPlaying = session ? session.play : false;
+                    init(loadedTrajectories);
+                    if (!wasPlaying) session.play = false;
+                }
+                break;
+
+            case 'command:stepForward':
+                if (session && trajectories) {
+                    session.play = false;
+                    singleStep();
+                    publishAllState();
+                }
+                break;
+
+            case 'command:setParam':
+                setParamFromGUI(data.paramName, data.value);
+                params[data.paramName] = data.value;
+                if (trajectories && constants
+                    && ['TIME_SCALE_SECONDS', 'DOUBLING_TIME_MINUTES'].includes(data.paramName)) {
+                    constants = Object.freeze({ ...constants, fromStepToMinutes: frameDuration() });
+                }
+                break;
+
+```
+
+### What the dashboards show
+
+Selecting a species publishes its field at once (or an empty field for "none"), so that the 3D
+scene does not wait for the next frame. A change of colour is published to every dashboard.
+
+``` {.javascript #sw-cases-view}
+            case 'command:selectSpecies':
+                selectedSpecies = data.speciesName === 'null' ? null : data.speciesName;
+                publish('state:concentrations', {
+                    species: selectedSpecies,
+                    conc: concentrations?.[selectedSpecies]?.conc?.slice() ?? new Float64Array(0),
+                });
+                break;
+
+            case 'command:setBacteriaColor':
+                coloringRule[data.species] = data.color;
+                publish('state:coloringRule', { ...coloringRule });
+                break;
+
+            case 'command:setSaving':
+                savingEnabled = !!data.enabled;
+                break;
+
+            case 'command:setSavingFrequency':
+                savingFrequency = Math.max(1, Math.floor(data.frequency));
+                break;
+
+            case 'command:viz':
+                publish('state:viz', data);
+                break;
+
+            case 'command:terminate':
+                self.close();
+                break;
+```

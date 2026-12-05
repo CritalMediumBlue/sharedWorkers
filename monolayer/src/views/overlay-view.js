@@ -1,20 +1,11 @@
-/**
- * overlay-view.js — Text stats dashboard window.
- *
- * Receives simulation progress data from the SharedWorker and
- * displays step count, simulated time, and integral values.
- */
-
 import { connectToWorker } from '../lib/worker-client.js';
 
 export function mountOverlayView(workerName) {
-    // ── DOM setup ──
     const overlay = document.createElement('div');
     overlay.id = 'dynamic-text-overlay';
     overlay.innerText = 'Waiting for simulation to start…';
     document.body.appendChild(overlay);
 
-    // ── Worker connection ──
     connectToWorker(['state:overlay'], onMessage, workerName);
 
     function onMessage(msg) {

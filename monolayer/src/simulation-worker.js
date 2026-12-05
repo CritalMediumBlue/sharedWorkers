@@ -1,20 +1,10 @@
-/**
- * simulation-worker.js — SharedWorker
- * 
- * Owns the entire simulation lifecycle: state, stepping, statistics.
- * Publishes state to dashboard windows on topic-based subscriptions.
- * Receives commands from the controller window.
- */
-
 import { createBacteriumSystem, updateSimulation, setParamFromGUI, getGlobalSpeciesConcentrations } from './simulation/simulationManager.js';
 import { createStates, createHistories, createConstants, updateHistories, getHistories, resetHistories, doublingTimeMinutes } from './simulation/stateManager.js';
 import { frameCells, frameCount } from './simulation/trajectories.js';
 import { createSeededMath, evaluateEquations, randomSeed } from './simulation/equations.js';
-import * as physicsManager from './simulation/physics/physicsManager.js';
 import { CONFIG } from './config.js';
 
-// ─── Connection management ──────────────────────────────────────────────────
-const portSubscriptions = new Map(); // port → Set<topic>
+const portSubscriptions = new Map();
 
 function publish(topic, payload) {
     for (const [port, topics] of portSubscriptions) {
@@ -28,71 +18,38 @@ function publish(topic, payload) {
     }
 }
 
-// ─── Simulation state ───────────────────────────────────────────────────────
 let session = null;
 let constants = null;
-let trajectories = null;   // packed frames (trajectories.js), sent by the controller page
+let trajectories = null;
 let histories = null;
 let bacteriaDataUpdated = null;
 let concentrations = null;
-let previusVars = null;
-let previusParams = null;
-let storedProcessedData = null;
+let stepCount = 0;
+
+let vars = null;
+let params = null;
+let loadedTrajectories = null;
+
 let selectedSpecies = null;
 let coloringRule = {};
 let intervalId = null;
-let stepCount = 0;
-let savingState = true;
-let freq = 40; // Save every N steps when savingState is true
-let physicsMode = false;
+let savingEnabled = false;
+let savingFrequency = 40;
 
-// Seeded Math for the equations file: every init/reset restarts the random
-// sequence from `seed`, so a simulation is reproducible from its seed.
 let seed = randomSeed();
 const seededMath = createSeededMath(seed);
 
-// Hardcoded single-capsule defaults for the physics path
-const PHYSICS_CAPSULE_CONFIG = {
-    id: 'b0',
-    x: 0,
-    y: 0,
-    angle: 0,
-    halfLength: 1.5,
-    radius: 0.5,
-};
-const PHYSICS_DT = 0.01;           // seconds per Rapier sub-step
-const PHYSICS_MAX_STEPS = 10000;   // finite upper bound so the loop always ends
+const TICK_MS = 16;
 
-const TICK_MS = 16; // ≈60 Hz, similar to requestAnimationFrame
+const DEFAULT_COLOR = { r: 0, g: 0, b: 0, a: 1, intensity: 1 };
 
-// Default colours for species (visible defaults so bacteria aren't invisible)
-const defaultColors = [
-    { r: 0, g: 0,  b: 0,  a: 1, intensity: 1 }
-];
-
-// ─── Helpers ────────────────────────────────────────────────────────────────
-
-/** Strip function references from vars so the object is postMessage-safe */
-function serializeVars(vars) {
-    const result = { int: {}, ext: {} };
-    for (const name of Object.keys(vars.int)) result.int[name] = { name };
-    for (const name of Object.keys(vars.ext)) result.ext[name] = { name };
-    return result;
-}
-
-/** Build the payload used by state:init (also resent to late-joining ports) */
 function buildInitPayload() {
     return {
-        config: CONFIG,
-        speciesNames: Object.keys(previusVars.int),
-        extSpeciesNames: Object.keys(previusVars.ext),
+        speciesNames: Object.keys(vars.int),
+        extSpeciesNames: Object.keys(vars.ext),
         coloringRule: { ...coloringRule },
     };
 }
-
-
-
-// ─── Simulation lifecycle ───────────────────────────────────────────────────
 
 function init(packedTrajectories) {
     stopLoop();
@@ -102,15 +59,15 @@ function init(packedTrajectories) {
     seededMath.reseed(seed);
 
     createBacteriumSystem(
-        CONFIG, previusVars, previusParams,
+        CONFIG, vars, params,
         frameCells(trajectories, session.currentTimeStep),
         trajectories.lineage,
     );
 
     constants = createConstants();
-    createHistories(Object.keys(previusVars.int).length);
+    createHistories(Object.keys(vars.int).length);
     constants.numberOfTimeSteps = frameCount(trajectories);
-    constants.fromStepToMinutes = doublingTimeMinutes(previusParams) / trajectories.averageLifetime;
+    constants.fromStepToMinutes = frameDuration();
     Object.freeze(constants);
 
     resetHistories();
@@ -122,73 +79,35 @@ function init(packedTrajectories) {
     startLoop();
 }
 
-async function initPhysics() {
-    stopLoop();
-
-    await physicsManager.init(PHYSICS_CAPSULE_CONFIG);
-
-    const seedBacteria = physicsManager.getBacteriaSnapshot();
-    const lineageMap = { [PHYSICS_CAPSULE_CONFIG.id]: 0 };
-
-    ({ session } = createStates());
-    seededMath.reseed(seed);
-
-    createBacteriumSystem(CONFIG, previusVars, previusParams, seedBacteria, lineageMap);
-
-    constants = createConstants();
-    createHistories(Object.keys(previusVars.int).length);
-    constants.numberOfTimeSteps = PHYSICS_MAX_STEPS;
-    constants.fromStepToMinutes = 0.1;
-    Object.freeze(constants);
-
-    resetHistories();
-    stepCount = 0;
-
-    publish('state:init', buildInitPayload());
-
-    session.play = true;
-    startLoop();
+function frameDuration() {
+    return doublingTimeMinutes(params) / trajectories.averageLifetime;
 }
 
 function singleStep() {
-    if (!session) return;
+    if (!session || !trajectories) return;
     if (session.currentTimeStep >= constants.numberOfTimeSteps) return;
 
-    let currentBacteria;
-    if (physicsMode) {
-        physicsManager.step(PHYSICS_DT);
-        currentBacteria = physicsManager.getBacteriaSnapshot();
-    } else {
-        if (!trajectories) return;
-        currentBacteria = frameCells(trajectories, session.currentTimeStep);
-    }
-
+    const currentBacteria = frameCells(trajectories, session.currentTimeStep);
     ({ bacteriaDataUpdated, concentrations } =
-        updateSimulation(currentBacteria, constants.fromStepToMinutes, previusParams));
+        updateSimulation(currentBacteria, constants.fromStepToMinutes, params));
 
-    const globalParams = getGlobalSpeciesConcentrations(bacteriaDataUpdated);
-    updateHistories(globalParams.mean);
+    updateHistories(getGlobalSpeciesConcentrations(bacteriaDataUpdated).mean);
     histories = getHistories();
     session.currentTimeStep++;
     stepCount++;
 
-
-    if (savingState && stepCount % freq === 0) {
-        console.log(`Saving state at step ${session.currentTimeStep} / ${constants.numberOfTimeSteps}`);
-        savestate();
+    if (savingEnabled && stepCount % savingFrequency === 0) {
+        saveFrame();
     }
-
-
-
 }
 
-function savestate() {
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        publish('state:save', {
-            filename: `bacteria_state_${timestamp}.json`,
-            data: bacteriaDataUpdated,
-        });
-    }
+function saveFrame() {
+    publish('state:save', {
+        frame: stepCount,
+        filename: `frame_${String(stepCount).padStart(6, '0')}.json`,
+        data: bacteriaDataUpdated,
+    });
+}
 
 function publishAllState() {
     publish('state:bacteria', bacteriaDataUpdated);
@@ -196,7 +115,7 @@ function publishAllState() {
     if (selectedSpecies && concentrations?.[selectedSpecies]) {
         publish('state:concentrations', {
             species: selectedSpecies,
-            conc: concentrations[selectedSpecies].conc.slice(),   // typed-array copy: cheap to post
+            conc: concentrations[selectedSpecies].conc.slice(),
         });
     }
 
@@ -214,29 +133,10 @@ function tick() {
 
     singleStep();
 
-    // Publish at different cadences (matching original render logic)
     if (stepCount % 2 === 0) {
-        publish('state:bacteria', bacteriaDataUpdated);
-
-        if (selectedSpecies && concentrations?.[selectedSpecies]) {
-            publish('state:concentrations', {
-                species: selectedSpecies,
-                conc: concentrations[selectedSpecies].conc.slice(),   // typed-array copy: cheap to post
-            });
-        }
-
-        publish('state:overlay', {
-            currentTimeStep: session.currentTimeStep,
-            numberOfTimeSteps: constants.numberOfTimeSteps,
-            fromStepToMinutes: constants.fromStepToMinutes,
-        });
+        publishAllState();
     }
 
-    if (stepCount % 2 === 0) {
-        publish('state:histories', histories);
-    }
-
-    // Finished?
     if (session.currentTimeStep >= constants.numberOfTimeSteps) {
         publish('state:finished', {});
         session.play = false;
@@ -250,10 +150,11 @@ function startLoop() {
 }
 
 function stopLoop() {
-    if (intervalId) { clearInterval(intervalId); intervalId = null; }
+    if (intervalId) {
+        clearInterval(intervalId);
+        intervalId = null;
+    }
 }
-
-// ─── Port connection handler ────────────────────────────────────────────────
 
 self.onconnect = (e) => {
     const port = e.ports[0];
@@ -264,12 +165,9 @@ self.onconnect = (e) => {
         const { type, data } = event.data;
 
         switch (type) {
-
-            // ── Subscription management ──
             case 'subscribe':
                 (data.topics || []).forEach(t => topics.add(t));
-                // Late-joining window: resend current init state if available
-                if (topics.has('state:init') && session && previusVars) {
+                if (topics.has('state:init') && session && vars) {
                     port.postMessage({ type: 'state:init', data: buildInitPayload() });
                 }
                 break;
@@ -278,11 +176,10 @@ self.onconnect = (e) => {
                 (data.topics || []).forEach(t => topics.delete(t));
                 break;
 
-            // ── Identity: is this worker still unused? ──
             case 'command:hello':
                 port.postMessage({
                     type: 'state:hello',
-                    data: { fresh: previusVars === null && session === null, seed },
+                    data: { fresh: vars === null && session === null, seed },
                 });
                 break;
 
@@ -290,63 +187,57 @@ self.onconnect = (e) => {
                 portSubscriptions.delete(port);
                 break;
 
-            // ── File loading ──
-            case 'command:loadEquations': {
+            case 'command:loadCircuit': {
+                const fileTitle = data.filename || 'circuit.js';
                 try {
-                    ({ vars: previusVars, params: previusParams } = evaluateEquations(data.text, seededMath.math));
+                    ({ vars, params } = evaluateEquations(data.text, seededMath.math));
                 } catch (err) {
-                    port.postMessage({ type: 'error', data: { message: `Equations eval failed: ${err.message}` } });
+                    port.postMessage({
+                        type: 'circuit:failed',
+                        data: { fileTitle, message: `Could not load ${fileTitle}: ${err.message}` },
+                    });
                     break;
                 }
 
-                // Assign default visible colours
-                Object.keys(previusVars.int).forEach((name, i) => {
-                    coloringRule[name] = { ...defaultColors[i % defaultColors.length] };
+                Object.keys(vars.int).forEach((name) => {
+                    coloringRule[name] = { ...DEFAULT_COLOR };
                 });
 
                 port.postMessage({
-                    type: 'equations:loaded',
+                    type: 'circuit:loaded',
                     data: {
-                        vars: serializeVars(previusVars),
-                        params: { ...previusParams },
-                        intSpeciesNames: Object.keys(previusVars.int),
-                        extSpeciesNames: Object.keys(previusVars.ext),
-                        fileTitle: data.filename || 'Unknown Equations',
+                        params: { ...params },
+                        intSpeciesNames: Object.keys(vars.int),
+                        extSpeciesNames: Object.keys(vars.ext),
+                        fileTitle,
                     },
                 });
                 break;
             }
 
-            // Trajectories parsed and packed once by the controller page (trajectories.js),
-            // so that every simulation holds only the compact typed arrays
-            case 'command:loadTrajectories': {
-                storedProcessedData = data.trajectories;
+            case 'command:loadTrajectories':
+                loadedTrajectories = data.trajectories;
                 port.postMessage({
-                    type: 'data:loaded',
-                    data: { timeSteps: frameCount(storedProcessedData), fileTitle: storedProcessedData.fileTitle },
+                    type: 'trajectories:loaded',
+                    data: { timeSteps: frameCount(loadedTrajectories), fileTitle: loadedTrajectories.fileTitle },
                 });
                 break;
-            }
 
-            // ── Simulation commands ──
             case 'command:setSeed':
                 seed = data.seed >>> 0;
                 break;
 
-            case 'command:setPhysicsMode':
-                physicsMode = !!data.enabled;
-                break;
-
             case 'command:init':
-                if (physicsMode && previusVars && previusParams) {
-                    initPhysics();
-                } else if (storedProcessedData && previusVars && previusParams) {
-                    init(storedProcessedData);
+                if (loadedTrajectories && vars && params) {
+                    init(loadedTrajectories);
                 }
                 break;
 
             case 'command:start':
-                if (session) { session.play = true; if (!intervalId) startLoop(); }
+                if (session) {
+                    session.play = true;
+                    if (!intervalId) startLoop();
+                }
                 break;
 
             case 'command:pause':
@@ -361,18 +252,15 @@ self.onconnect = (e) => {
                 break;
 
             case 'command:reset':
-                if (physicsMode && previusVars && previusParams) {
+                if (loadedTrajectories && vars && params) {
                     const wasPlaying = session ? session.play : false;
-                    initPhysics().then(() => { if (!wasPlaying) session.play = false; });
-                } else if (storedProcessedData && previusVars && previusParams) {
-                    const wasPlaying = session ? session.play : false;
-                    init(storedProcessedData);
+                    init(loadedTrajectories);
                     if (!wasPlaying) session.play = false;
                 }
                 break;
 
             case 'command:stepForward':
-                if (session && (physicsMode || trajectories)) {
+                if (session && trajectories) {
                     session.play = false;
                     singleStep();
                     publishAllState();
@@ -381,20 +269,15 @@ self.onconnect = (e) => {
 
             case 'command:setParam':
                 setParamFromGUI(data.paramName, data.value);
-                previusParams[data.paramName] = data.value;
-                // The frame duration follows the doubling time, ln 2 / alpha
-                if (!physicsMode && trajectories && constants
-                    && ['alpha', 'TIME_SCALE_SECONDS', 'DOUBLING_TIME_MINUTES'].includes(data.paramName)) {
-                    constants = Object.freeze({
-                        ...constants,
-                        fromStepToMinutes: doublingTimeMinutes(previusParams) / trajectories.averageLifetime,
-                    });
+                params[data.paramName] = data.value;
+                if (trajectories && constants
+                    && ['TIME_SCALE_SECONDS', 'DOUBLING_TIME_MINUTES'].includes(data.paramName)) {
+                    constants = Object.freeze({ ...constants, fromStepToMinutes: frameDuration() });
                 }
                 break;
 
             case 'command:selectSpecies':
                 selectedSpecies = data.speciesName === 'null' ? null : data.speciesName;
-                //trigger rendering of new selected species by republishing current state
                 publish('state:concentrations', {
                     species: selectedSpecies,
                     conc: concentrations?.[selectedSpecies]?.conc?.slice() ?? new Float64Array(0),
@@ -407,22 +290,20 @@ self.onconnect = (e) => {
                 break;
 
             case 'command:setSaving':
-                savingState = !!data.enabled;
+                savingEnabled = !!data.enabled;
                 break;
 
             case 'command:setSavingFrequency':
-                freq = Math.max(1, Math.floor(data.frequency));
+                savingFrequency = Math.max(1, Math.floor(data.frequency));
                 break;
 
             case 'command:viz':
-                // Relay visualization commands to scene windows
                 publish('state:viz', data);
                 break;
 
             case 'command:terminate':
                 self.close();
                 break;
-
         }
     };
 

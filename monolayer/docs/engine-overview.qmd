@@ -1,0 +1,190 @@
+---
+title: "Engine overview"
+subtitle: "`src/config.js`, `src/simulation/simulationManager.js`"
+---
+
+The engine is about a thousand lines of plain JavaScript with one dependency, the diffusion solver
+[`handy-diffusion`](https://www.npmjs.com/package/handy-diffusion). It uses no Node.js and no
+browser API. That is what lets the very same files run headless in the
+[batch runner](batch.qmd) and live in the [browser](browser.qmd), where a run with the same seed
+gives the same numbers.
+
+```{mermaid}
+flowchart TB
+  subgraph inputs[Inputs]
+    T[trajectory file<br/>cells per frame]
+    C[circuit file<br/>your equations]
+  end
+  T --> DP[dataProcessor.js<br/>parse, measure lifetime]
+  DP --> TR[trajectories.js<br/>pack into typed arrays]
+  C --> EQ[equations.js<br/>evaluate, validate, seed]
+  EQ --> SM[simulationManager.js<br/>create, step]
+  TR -->|one frame per step| SM
+  SM --> SG[signalling.js<br/>Strang split, diffusion]
+  SG --> CU[cytoplasmUpdater.js<br/>RK4 per cell, grid coupling]
+  SG --> HD[(handy-diffusion<br/>ADI solver)]
+  CU --> CS[cytoplasmState.js<br/>model state]
+  SG --> CS
+  SM --> OUT[cells with concentrations<br/>for this frame]
+```
+
+A simulation is two calls. `createBacteriumSystem` loads a circuit onto the cells of the first
+frame; `updateSimulation` then advances it by one frame at a time, handing back every cell with
+its concentrations. Everything between those two calls is on the following pages:
+
+| Module | Chapter |
+|---|---|
+| `config.js`, `simulationManager.js` | this page |
+| `dataProcessor.js`, `trajectories.js` | [Reading the cell trajectories](engine-trajectories.qmd) |
+| `equations.js`, `intracellular/cytoplasmState.js`, `stateManager.js` | [Model state](engine-state.qmd) |
+| `signalling.js` | [The signalling step](engine-signalling.qmd) |
+| `intracellular/cytoplasmUpdater.js` | [Reactions inside a cell](engine-intracellular.qmd) |
+
+All model state lives at module level. A JavaScript module is evaluated once per thread, so each
+simulation thread (a worker of the batch runner, or a SharedWorker in the browser) holds exactly
+one model, and several simulations run side by side without sharing anything.
+
+## Configuration
+
+``` {.javascript file=src/config.js}
+export const CONFIG = {
+    <<config-grid>>
+    <<config-display>>
+};
+```
+
+One object holds every setting that belongs to neither the circuit nor the trajectories. Two
+groups matter for the results.
+
+`GRID` is the diffusion grid: 200 × 120 nodes with spacing `dx` = 0.5 µm, i.e. 100 × 60 µm,
+which is the chamber of the mechanical simulation. `DATA.Y_OFFSET` is subtracted from the y
+coordinate of every cell when a trajectory file is [read](engine-trajectories.qmd): the chamber
+sits at $140 \le y \le 200$ µm in the trajectory files, and the offset centres it on the grid,
+whose y range is ±30 µm. Both are defaults: the batch runner takes `grid` and `yOffset` from its
+[configuration](batch.qmd#configuration-files), so trajectories from a differently sized chamber
+need no change here.
+
+``` {.javascript #config-grid}
+GRID: {
+    WIDTH: 200,
+    HEIGHT: 120,
+    dx: 0.5,
+},
+DATA: {
+    Y_OFFSET: 170,
+},
+```
+
+The rest is for the browser's [3D views](browser-views.qmd): the scene and its camera, the level of
+detail of a cell's capsule mesh and the size of the pool of meshes, and the same for the phase
+portrait.
+
+``` {.javascript #config-display}
+SCENE: {
+    FOG_COLOR: 0x0f0000,
+    FOG_NEAR: 5,
+    FOG_FAR: 120,
+    CAMERA_FOV: 75,
+    CAMERA_NEAR: 5,
+    CAMERA_FAR: 1000,
+    CAMERA_POSITION: { x: 0, y: 0, z: 70 },
+    CAMERA_LOOKAT: { x: 0, y: 0, z: 0 },
+    CONTROLS_MAX_DISTANCE: 100,
+    CONTROLS_MIN_DISTANCE: 10,
+},
+BACTERIUM: {
+    CAP_SEGMENTS: 3,
+    RADIAL_SEGMENTS: 7,
+    INITIAL_POOL_SIZE: 2000,
+    POOL_GROWTH_FACTOR: 1.1,
+    WIREFRAME_SCALE: 1.02,
+},
+PHASE_PORTRAIT: {
+    FOG_COLOR: 0x0f0000,
+    FOG_NEAR: 1,
+    FOG_FAR: 10,
+    CAMERA_FOV: 75,
+    CAMERA_NEAR: 0.01,
+    CAMERA_FAR: 100,
+    CAMERA_POSITION: { x: 0.5, y: 0.5, z: 3 },
+    CAMERA_LOOKAT: { x: 0.5, y: 0.5, z: 0.5 },
+    CONTROLS_MAX_DISTANCE: 10,
+    CONTROLS_MIN_DISTANCE: 0.1,
+    CAPSULE_SCALE: 0.008,
+},
+```
+
+## The simulation manager
+
+``` {.javascript file=src/simulation/simulationManager.js}
+<<manager-state>>
+
+<<manager-create>>
+
+<<manager-param>>
+
+<<manager-update>>
+
+<<manager-means>>
+```
+
+The thin interface that the batch runner and the browser call. It remembers the grid geometry and
+the names of the intracellular species, and forwards everything else to
+[the signalling step](engine-signalling.qmd).
+
+``` {.javascript #manager-state}
+import { updateSignallingCircuit, setModel, setParameter } from './signalling.js';
+
+let WIDTH;
+let HEIGHT;
+let dx;
+let speciesNames = [];
+let meanConcentrations = [];
+```
+
+`createBacteriumSystem` sets a new model from the configuration, the evaluated circuit
+(`vars`, `params`), the cells of the first frame and the lineage. This is the moment every
+first-frame cell gets its initial values, including anything the circuit draws at random, so the
+seeded generator must have been reseeded just before; both callers do that.
+
+``` {.javascript #manager-create}
+export function createBacteriumSystem(config, vars, params, bacteriaData, lineageMap) {
+    ({ WIDTH, HEIGHT, dx } = config.GRID);
+    speciesNames = Object.keys(vars.int);
+    meanConcentrations = new Array(speciesNames.length).fill(0);
+    setModel(params, vars, config, bacteriaData, lineageMap);
+}
+```
+
+The browser's parameter sliders change a parameter of the running model through this function.
+
+``` {.javascript #manager-param}
+export const setParamFromGUI = (paramName, newValue) => { setParameter(paramName, newValue); };
+```
+
+`updateSimulation` advances the model by one frame. The frame lasts `minutesPerStep` minutes,
+which the caller derives from the doubling time
+([why](engine-trajectories.qmd#the-mean-cell-lifetime)); here it is converted into the circuit's
+own time unit.
+
+``` {.javascript #manager-update}
+export function updateSimulation(currentBacteria, minutesPerStep, params) {
+    const frameDuration = (minutesPerStep * 60) / params.TIME_SCALE_SECONDS;
+    const { bacteriaDataUpdated, concentrations } = updateSignallingCircuit(currentBacteria, HEIGHT, WIDTH, dx, frameDuration);
+    return { bacteriaDataUpdated, concentrations };
+}
+```
+
+The mean of every intracellular species over the cells of a frame, for the browser's time-series
+plot. The array is reused from frame to frame, so it is zeroed first.
+
+``` {.javascript #manager-means}
+export function getGlobalSpeciesConcentrations(bacteriaData) {
+    meanConcentrations.fill(0);
+    speciesNames.forEach((name, index) => {
+        for (const bacterium of bacteriaData) meanConcentrations[index] += bacterium.cytoplasmConcentrations[name];
+        meanConcentrations[index] /= bacteriaData.length;
+    });
+    return { mean: meanConcentrations };
+}
+```

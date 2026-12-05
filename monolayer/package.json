@@ -1,28 +1,31 @@
 {
-  "devDependencies": {
-    "@eslint/js": "^9.39.3",
-    "@vitest/coverage-v8": "^4.1.12",
-    "@vitest/ui": "^4.1.12",
-    "dependency-cruiser": "^17.3.5",
-    "eslint": "^10.1.0",
-    "globals": "^17.3.0",
-    "jsdoc": "^4.0.4",
-    "vite": "^7.3.7",
-    "vitest": "^4.1.12"
+  "name": "monolayer",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Agent-based simulation of signalling circuits in a growing bacterial monolayer, written as a literate program: any circuit, precomputed cell trajectories, diffusion on a grid.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
   },
   "scripts": {
+    "tangle": "tools/tangle.sh",
     "dev": "vite",
     "build": "vite build",
-    "docs": "jsdoc -c jsdoc.conf.json && open docs/index.html ",
-    "dependency": "npx depcruise src --include-only '^src' --output-type dot | dot -T svg > dependency-graph.svg",
-    "test": "vitest --ui --watch",
-    "batch": "node --max-old-space-size=8192 --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/batch.mjs"
+    "preview": "vite preview",
+    "test": "vitest run",
+    "batch": "node --max-old-space-size=8192 scripts/batch.mjs",
+    "baseline": "node tools/run-baselines.mjs",
+    "baseline:check": "node tools/compare-baselines.mjs tests/baselines/demo.json baseline-output"
   },
   "dependencies": {
-    "@dimforge/rapier2d-compat": "^0.19.3",
-    "chart.js": "^4.5.1",
-    "handy-diffusion": "^1.0.10",
-    "three": "^0.182.0",
-    "tweakpane": "^4.0.5"
+    "chart.js": "4.5.1",
+    "handy-diffusion": "1.1.5",
+    "three": "0.182.0",
+    "tweakpane": "4.0.5"
+  },
+  "devDependencies": {
+    "vite": "7.3.7",
+    "vitest": "4.1.12"
   }
 }

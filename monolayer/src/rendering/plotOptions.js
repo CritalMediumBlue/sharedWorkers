@@ -1,7 +1,7 @@
 export function createPlotOptions() {
     const axisTextColor = "rgb(255, 255, 255)";
-    const gridColor = "rgba(255, 255, 255, 0.4)"; 
-    
+    const gridColor = "rgba(255, 255, 255, 0.4)";
+
     return {
         responsive: false,
         maintainAspectRatio: false,
@@ -35,11 +35,11 @@ export function createPlotOptions() {
                     label: function(context) {
                         const label = context.dataset.label || '';
                         const value = context.parsed.y;
-                        
+
                         if (label.includes('±SD') || label === '') {
                             return null;
                         }
-                        
+
                         return `${label}: ${value.toFixed(2)}`;
                     }
                 }

@@ -1,8 +1,6 @@
-// Grid dimensions, initialized when createMesh is called
 let WIDTH;
-let HEIGHT; 
+let HEIGHT;
 let dx;
-
 
 function createMesh(THREE, GRID) {
     WIDTH = GRID.WIDTH;
@@ -10,12 +8,12 @@ function createMesh(THREE, GRID) {
     dx = GRID.dx;
 
     const geometry = new THREE.PlaneGeometry(
-        (WIDTH - 1) * dx, 
-        (HEIGHT - 1) * dx, 
-        WIDTH - 1, 
+        (WIDTH - 1) * dx,
+        (HEIGHT - 1) * dx,
+        WIDTH - 1,
         HEIGHT - 1
-    ); // width, height, widthSegments, heightSegments
-    
+    );
+
     const material = new THREE.MeshBasicMaterial({
         wireframeLinewidth: 1,
         vertexColors: true,
@@ -38,25 +36,16 @@ export function setupMesh(stage, THREE, GRID) {
     surfaceMesh.position.set(0, 0, 0);
     surfaceMesh.rotation.z = Math.PI;
     stage.scene.add(surfaceMesh);
-    surfaceMesh.visible = false; 
+    surfaceMesh.visible = false;
 
     return surfaceMesh;
 }
 
-
-export const calculateColor = (concentration) => {
-    let con = concentration ;
-    const red = (Math.sin(con) + 1) / 2;
-    const green = (Math.sin(con - (2 * Math.PI / 3)) + 1) / 2;
-    const blue = (Math.sin(con - (4 * Math.PI / 3)) + 1) / 2;
-
-    return {
-        r: red,
-        g: green,
-        b: blue
-    };
-};
-
+export const calculateColor = (concentration) => ({
+    r: (Math.sin(concentration) + 1) / 2,
+    g: (Math.sin(concentration - (2 * Math.PI / 3)) + 1) / 2,
+    b: (Math.sin(concentration - (4 * Math.PI / 3)) + 1) / 2,
+});
 
 export function updateSurfaceMesh(surfaceMesh, concentrationData, heightMultiplier, translation, colorMultiplier) {
     const positions = surfaceMesh.geometry.attributes.position.array;
@@ -79,5 +68,4 @@ export function updateSurfaceMesh(surfaceMesh, concentrationData, heightMultipli
 
     surfaceMesh.geometry.attributes.position.needsUpdate = true;
     surfaceMesh.geometry.attributes.color.needsUpdate = true;
-
 }

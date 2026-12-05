@@ -1,0 +1,1430 @@
+---
+title: "The dashboards"
+subtitle: "`src/views/{scene-view,plot-view,overlay-view,phase-portrait}.js`, `src/rendering/*.js`, `src/rendering/geometries.test.js`"
+---
+
+Four kinds of dashboard window can watch a simulation, each opened from the **Dashboards** tab
+of the [controller](browser-controller.qmd) and each connected to the same
+[simulation worker](browser-worker.qmd):
+
+| Window | Shows | Subscribes to |
+|---|---|---|
+| **3D scene** (`?view=3d`) | every cell as a capsule, coloured by its concentrations; optionally the extracellular field as a coloured surface | `state:init`, `state:bacteria`, `state:concentrations`, `state:coloringRule`, `state:viz` |
+| **Plot** (`?view=plot`) | mean concentration of every intracellular species over the last 500 frames | `state:init`, `state:histories`, `state:coloringRule` |
+| **Monitor** (`?view=overlay`) | current frame, simulated time, duration of a frame | `state:overlay` |
+| **Phase portrait** (`?view=phase-portrait`) | every cell as a point in the space of the first three species | `state:init`, `state:bacteria`, `state:coloringRule` |
+
+The 3D views use [three.js](https://threejs.org) and the plot [Chart.js](https://www.chartjs.org);
+both are loaded only by the windows that need them.
+
+The views **render on demand**: new data only marks what changed and requests one animation
+frame, in which the changed parts are updated and the scene is drawn once. Nothing is recomputed
+or drawn while neither the data, nor the camera, nor a visualisation setting changes — a view that
+sits still costs nothing.
+
+## Overview
+
+``` {.javascript file=src/views/scene-view.js}
+<<scene-imports>>
+<<scene-state>>
+
+<<scene-connect>>
+
+<<scene-setup>>
+
+<<scene-scale-bar>>
+
+<<scene-colours>>
+
+<<scene-viz-commands>>
+
+<<scene-render>>
+}
+```
+
+``` {.javascript file=src/views/plot-view.js}
+<<plot-view>>
+```
+
+``` {.javascript file=src/views/overlay-view.js}
+<<overlay-view>>
+```
+
+``` {.javascript file=src/views/phase-portrait.js}
+<<phase-imports>>
+<<phase-state>>
+
+<<phase-connect>>
+
+<<phase-setup>>
+
+<<phase-colours>>
+
+<<phase-render>>
+
+<<phase-labels>>
+}
+```
+
+``` {.javascript file=src/rendering/vendor.js}
+<<render-vendor>>
+```
+
+``` {.javascript file=src/rendering/stage.js}
+<<render-stage>>
+```
+
+``` {.javascript file=src/rendering/geometries.js}
+<<render-geometries>>
+```
+
+``` {.javascript file=src/rendering/capsulePool.js}
+<<capsules-pool>>
+
+<<capsules-update>>
+
+<<capsules-phase>>
+
+<<capsules-geometry>>
+```
+
+``` {.javascript file=src/rendering/mesh.js}
+<<render-mesh>>
+```
+
+``` {.javascript file=src/rendering/plot.js}
+<<render-plot>>
+```
+
+``` {.javascript file=src/rendering/plotOptions.js}
+<<render-plot-options>>
+```
+
+``` {.javascript file=src/rendering/geometries.test.js}
+<<test-colours-imports>>
+
+<<test-colours-previous>>
+
+<<test-colours-case>>
+```
+
+## The 3D scene
+
+### State
+
+The scene keeps the latest cells and field it received, flags for what changed since the last
+drawing (`capsulesDirty`, `meshDirty`), the visualisation settings sent from the controller's
+Visualization tab, and the state of the colour scale bar of the field (redrawn only when the range
+of the field or the colour scale changes).
+
+``` {.javascript #scene-imports}
+import { connectToWorker } from '../lib/worker-client.js';
+import { THREE, OrbitControls } from '../rendering/vendor.js';
+import { setupStage, createRenderScheduler } from '../rendering/stage.js';
+import { setupCapsulePool, updateCapsules, setBacterialColor } from '../rendering/capsulePool.js';
+import { setupMesh, updateSurfaceMesh, calculateColor } from '../rendering/mesh.js';
+import { CONFIG } from '../config.js';
+
+export function mountSceneView(workerName) {
+```
+
+``` {.javascript #scene-state}
+    let stage = {};
+    let capsules = [];
+    let mesh = null;
+    let latestBacteria = null;
+    let latestConcentration = null;
+    let ready = false;
+
+    let capsulesDirty = false;
+    let meshDirty = false;
+    let resizeListening = false;
+    const requestRender = createRenderScheduler(renderFrame);
+
+    let capsuleVisibility = true;
+    let meshScale = 60;
+    let meshTranslationZ = 0;
+    let colorMultiplier = 100;
+    let helperGrid = null;
+    let helperAxes = null;
+
+    let scaleBarCanvas = null;
+    let scaleBarCtx = null;
+    let lastScaleBarMin = null;
+    let lastScaleBarMax = null;
+    let lastScaleBarColorMultiplier = null;
+```
+
+### Messages
+
+``` {.javascript #scene-connect}
+    connectToWorker(
+        ['state:init', 'state:bacteria', 'state:concentrations', 'state:coloringRule', 'state:viz'],
+        onMessage,
+        workerName
+    );
+
+    function onMessage(msg) {
+        switch (msg.type) {
+            case 'state:init':
+                setupScene(msg.data);
+                break;
+
+            case 'state:bacteria':
+                latestBacteria = msg.data;
+                capsulesDirty = true;
+                requestRender();
+                break;
+
+            case 'state:concentrations':
+                latestConcentration = msg.data;
+                meshDirty = true;
+                requestRender();
+                break;
+
+            case 'state:coloringRule':
+                applyColoringRule(msg.data);
+                break;
+
+            case 'state:viz':
+                handleVizCommand(msg.data);
+                break;
+        }
+    }
+```
+
+### Setting up the scene
+
+Runs on `state:init`, i.e. at the start of every run: the stage (scene, camera, renderer), a pool
+of capsule meshes, the surface mesh of the field, helper axes and a 1 µm grid (hidden until
+switched on), fog, the colours, and the scale bar. The camera's orbit controls have no damping,
+so they only change on input; the scene is redrawn when they change and when the window is
+resized.
+
+The coordinates are those of the engine: the colony is centred on the origin, 100 µm wide
+(x) and 60 µm high (y), and 1 unit is 1 µm. The camera looks down the z axis from 70 µm.
+
+``` {.javascript #scene-setup}
+    function setupScene(initData) {
+        const SCENE     = CONFIG.SCENE;
+        const BACTERIUM = CONFIG.BACTERIUM;
+        const GRID      = CONFIG.GRID;
+
+        stage    = setupStage(SCENE, THREE, OrbitControls, stage, mesh, capsules);
+        capsules = setupCapsulePool(stage, BACTERIUM, THREE, capsules);
+        mesh     = setupMesh(stage, THREE, GRID);
+
+        helperAxes = new THREE.AxesHelper(100);
+        helperGrid = new THREE.GridHelper(200, 200, 0xFFFFFF, 0xFFFFFF);
+        helperGrid.material.transparent = true;
+        helperGrid.material.opacity = 0.50;
+        helperGrid.rotation.x = Math.PI / 2;
+        helperGrid.visible = false;
+        helperAxes.visible = false;
+        stage.scene.add(helperAxes);
+        stage.scene.add(helperGrid);
+
+        stage.scene.fog = new THREE.Fog(SCENE.FOG_COLOR, SCENE.FOG_NEAR, SCENE.FOG_FAR);
+
+        if (initData.coloringRule) {
+            applyColoringRule(initData.coloringRule);
+        }
+
+        setupScaleBar();
+
+        stage.camera.controls.addEventListener('change', requestRender);
+        if (!resizeListening) {
+            window.addEventListener('resize', requestRender);
+            resizeListening = true;
+        }
+
+        ready = true;
+        capsulesDirty = latestBacteria !== null;
+        meshDirty = latestConcentration !== null;
+        requestRender();
+    }
+```
+
+### The colour scale of the field
+
+A 60 × 220 pixel canvas in the bottom right corner, shown with the field: a strip drawn row by row
+from the highest concentration (top) to the lowest (bottom) with the same colour function as the
+surface, a border, and the maximum, middle and minimum values.
+
+``` {.javascript #scene-scale-bar}
+    function setupScaleBar() {
+        if (scaleBarCanvas && scaleBarCanvas.parentNode) {
+            scaleBarCanvas.parentNode.removeChild(scaleBarCanvas);
+        }
+
+        scaleBarCanvas = document.createElement('canvas');
+        scaleBarCanvas.width  = 60;
+        scaleBarCanvas.height = 220;
+        scaleBarCanvas.style.position   = 'fixed';
+        scaleBarCanvas.style.bottom     = '20px';
+        scaleBarCanvas.style.right      = '20px';
+        scaleBarCanvas.style.zIndex     = '10';
+        scaleBarCanvas.style.display    = 'none';
+        scaleBarCanvas.style.pointerEvents = 'none';
+        document.body.appendChild(scaleBarCanvas);
+
+        scaleBarCtx = scaleBarCanvas.getContext('2d');
+    }
+
+    function drawScaleBar(minVal, maxVal, cm) {
+        const ctx    = scaleBarCtx;
+        const W      = scaleBarCanvas.width;
+        const H      = scaleBarCanvas.height;
+        const barX   = 0;
+        const barW   = 20;
+        const barTop = 20;
+        const barH   = H - 50;
+
+        ctx.clearRect(0, 0, W, H);
+
+        for (let py = 0; py < barH; py++) {
+            const t = 1 - py / (barH - 1);
+            const concentration = minVal + t * (maxVal - minVal);
+            const { r, g, b } = calculateColor(concentration * cm);
+            ctx.fillStyle = `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})`;
+            ctx.fillRect(barX, barTop + py, barW, 1);
+        }
+
+        ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(barX, barTop, barW, barH);
+
+        ctx.fillStyle = 'white';
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'left';
+
+        ctx.fillText(maxVal.toFixed(4), barX + barW + 4, barTop + 6);
+        ctx.fillText(((minVal + maxVal) / 2).toFixed(4), barX + barW + 4, barTop + barH / 2 + 4);
+        ctx.fillText(minVal.toFixed(4), barX + barW + 4, barTop + barH + 4);
+    }
+```
+
+### Colours and settings
+
+`applyColoringRule` passes the colour of every species to the capsule colouring. The
+visualisation commands of the controller show or hide the field and its scale bar, show or hide
+the cells and the helpers, and change the height scale, the offset and the colour scale of the
+surface; changing the colour scale forces the scale bar to be redrawn. Which species' field is
+shown is not a visualisation command: the controller tells the worker, which from then on
+publishes that species' field (`state:concentrations`).
+
+``` {.javascript #scene-colours}
+    function applyColoringRule(rule) {
+        Object.entries(rule).forEach(([species, color]) => {
+            setBacterialColor(species, color);
+        });
+        capsulesDirty = true;
+        requestRender();
+    }
+```
+
+``` {.javascript #scene-viz-commands}
+    function handleVizCommand(data) {
+        if (!ready) return;
+        const { action, value } = data;
+
+        switch (action) {
+            case 'setMeshVisible':
+                if (mesh) mesh.visible = value;
+                if (scaleBarCanvas) scaleBarCanvas.style.display = value ? 'block' : 'none';
+                meshDirty = true;
+                break;
+            case 'setCapsuleVisibility':
+                capsuleVisibility = value;
+                capsulesDirty = true;
+                break;
+            case 'visibleGridAndAxes':
+                if (helperGrid) helperGrid.visible = value;
+                if (helperAxes) helperAxes.visible = value;
+                break;
+            case 'setMeshScale':
+                meshScale = value;
+                meshDirty = true;
+                break;
+            case 'translateMesh':
+                meshTranslationZ = value;
+                meshDirty = true;
+                break;
+            case 'setColorMultiplier':
+                colorMultiplier = value;
+                lastScaleBarColorMultiplier = null;
+                meshDirty = true;
+                break;
+        }
+        requestRender();
+    }
+```
+
+### Drawing
+
+One frame: update the capsules if the cells changed; update the surface if the field changed
+**and** the surface is visible (a hidden surface stays marked as changed until it is shown); find
+the range of the field and redraw the scale bar if the range or the colour scale changed; draw.
+
+``` {.javascript #scene-render}
+    function renderFrame() {
+        if (!ready) return;
+
+        if (capsulesDirty) {
+            capsulesDirty = false;
+            updateCapsules(latestBacteria, THREE, capsules, capsuleVisibility);
+        }
+
+        if (meshDirty && latestConcentration && mesh && mesh.visible) {
+            meshDirty = false;
+            updateSurfaceMesh(mesh, latestConcentration.conc, meshScale, meshTranslationZ, colorMultiplier);
+
+            const conc = latestConcentration.conc;
+            let minVal = Infinity, maxVal = -Infinity;
+            for (let i = 0; i < conc.length; i++) {
+                if (conc[i] < minVal) minVal = conc[i];
+                if (conc[i] > maxVal) maxVal = conc[i];
+            }
+
+            if (
+                minVal !== lastScaleBarMin ||
+                maxVal !== lastScaleBarMax ||
+                colorMultiplier !== lastScaleBarColorMultiplier
+            ) {
+                lastScaleBarMin = minVal;
+                lastScaleBarMax = maxVal;
+                lastScaleBarColorMultiplier = colorMultiplier;
+                drawScaleBar(minVal, maxVal, colorMultiplier);
+            }
+        }
+
+        stage.renderer.render(stage.scene, stage.camera);
+    }
+```
+
+## The plot
+
+The plot window creates the element the Chart.js module draws into, builds the chart on
+`state:init` from the species names and colours (a minimal stand-in for the circuit's `vars`,
+whose functions cannot be posted between threads) and updates it with every `state:histories`.
+
+``` {.javascript #plot-view}
+import { connectToWorker } from '../lib/worker-client.js';
+import { Chart } from '../rendering/vendor.js';
+import { setupPlot, updatePlot } from '../rendering/plot.js';
+
+export function mountPlotView(workerName) {
+    const plotDiv = document.createElement('div');
+    plotDiv.id = 'plot-overlay';
+    document.body.appendChild(plotDiv);
+
+    let chart = null;
+    let colorRule = {};
+
+    connectToWorker(
+        ['state:init', 'state:histories', 'state:coloringRule'],
+        onMessage,
+        workerName
+    );
+
+    function onMessage(msg) {
+        switch (msg.type) {
+            case 'state:init': {
+                const speciesVars = { int: {} };
+                (msg.data.speciesNames || []).forEach((name) => {
+                    speciesVars.int[name] = { name };
+                });
+                colorRule = msg.data.coloringRule || {};
+                chart = setupPlot(Chart, speciesVars, colorRule);
+                break;
+            }
+
+            case 'state:histories':
+                if (chart) {
+                    updatePlot(msg.data, chart, colorRule);
+                }
+                break;
+
+            case 'state:coloringRule':
+                colorRule = msg.data;
+                break;
+        }
+    }
+}
+```
+
+## The monitor
+
+Shows the frame counter of the run and the number of frames, the simulated time (frame counter ×
+frame duration, as hours, minutes and seconds), and how many seconds one frame represents — the
+doubling time over the mean cell lifetime of the trajectory file
+([why](engine-trajectories.qmd)), so it depends on both the circuit's `DOUBLING_TIME_MINUTES` and
+the file. The counter is the worker's `currentTimeStep`, the next frame to be computed: it starts
+at 1 ([why](engine-trajectories.qmd#frame-numbering)), so after $k$ frames it shows $k + 1$, and a
+run ends when it reaches the number of frames of the file.
+
+``` {.javascript #overlay-view}
+import { connectToWorker } from '../lib/worker-client.js';
+
+export function mountOverlayView(workerName) {
+    const overlay = document.createElement('div');
+    overlay.id = 'dynamic-text-overlay';
+    overlay.innerText = 'Waiting for simulation to start…';
+    document.body.appendChild(overlay);
+
+    connectToWorker(['state:overlay'], onMessage, workerName);
+
+    function onMessage(msg) {
+        if (msg.type !== 'state:overlay') return;
+
+        const d = msg.data;
+        const timeInMinutes = d.currentTimeStep * d.fromStepToMinutes;
+        const totalSeconds  = Math.floor(timeInMinutes * 60);
+        const hours   = Math.floor(totalSeconds / 3600);
+        const minutes = Math.floor((totalSeconds % 3600) / 60);
+        const seconds = totalSeconds % 60;
+
+        const hh = String(hours).padStart(2, '0');
+        const mm = String(minutes).padStart(2, '0');
+        const ss = String(seconds).padStart(2, '0');
+
+        overlay.innerText =
+            `Step: ${d.currentTimeStep} / ${d.numberOfTimeSteps}\n` +
+            `Time: ${hh}:${mm}:${ss} hh:mm:ss\n` +
+            `One step represents ${(d.fromStepToMinutes * 60).toFixed(0)} seconds`;
+    }
+}
+```
+
+## The phase portrait
+
+Every cell is drawn at the point given by its first three intracellular species, in the order the
+circuit file defines them (for the *Secrete and sense* example: `producer`, `S`, `G`; for *Two
+signals*: `A`, `I`, `G`) — to choose the axes, order the species of a circuit accordingly. Each
+coordinate is normalised to $[0, 1]$ by its running
+maximum over the run (the minimum is always 0, because concentrations are non-negative). A capsule
+points in the direction its cell moved in this space since the previous frame — for a newborn
+cell, since its mother's previous position — so the flow of the population through the phase
+space is visible. Grids on the three coordinate planes, axis names and the maxima as axis labels
+complete the picture.
+
+``` {.javascript #phase-imports}
+import { connectToWorker } from '../lib/worker-client.js';
+import { THREE, OrbitControls } from '../rendering/vendor.js';
+import { setupStage, createRenderScheduler } from '../rendering/stage.js';
+import { setupCapsulePool, updateCapsulesPCA, setBacterialColor, resetPCAs } from '../rendering/capsulePool.js';
+import { CONFIG } from '../config.js';
+
+export function mountPhasePortraitView(workerName) {
+```
+
+``` {.javascript #phase-state}
+    let spriteX_max = null;
+    let spriteY_max = null;
+    let spriteZ_max = null;
+    let stage = {};
+    let capsules = [];
+    let latestBacteria = null;
+    let ready = false;
+    let xAxisName = '';
+    let yAxisName = '';
+    let zAxisName = '';
+    let maxConcentrations;
+
+    let capsuleVisibility = true;
+    let helperGridxy = null;
+    let helperGridyz = null;
+    let helperGridxz = null;
+    let helperAxes = null;
+    let updateScaleLabels = false;
+
+    let capsulesDirty = false;
+    let resizeListening = false;
+    const requestRender = createRenderScheduler(renderFrame);
+```
+
+``` {.javascript #phase-connect}
+    connectToWorker(
+        ['state:init', 'state:bacteria', 'state:coloringRule'],
+        onMessage,
+        workerName
+    );
+
+    function onMessage(msg) {
+        switch (msg.type) {
+            case 'state:init':
+                setupScene(msg.data);
+                resetPCAs();
+                break;
+
+            case 'state:bacteria':
+                latestBacteria = msg.data;
+                capsulesDirty = true;
+                requestRender();
+                break;
+
+            case 'state:coloringRule':
+                applyColoringRule(msg.data);
+                break;
+        }
+    }
+```
+
+``` {.javascript #phase-setup}
+    function setupScene(initData) {
+        const SCENE     = CONFIG.PHASE_PORTRAIT;
+        const BACTERIUM = CONFIG.BACTERIUM;
+
+        stage    = setupStage(SCENE, THREE, OrbitControls, stage, null, capsules);
+        capsules = setupCapsulePool(stage, BACTERIUM, THREE, capsules);
+
+        helperAxes = new THREE.AxesHelper(1);
+        helperGridxy = new THREE.GridHelper(1, 10, 0xFFFFFF, 0xFFFFFF);
+        helperGridxy.position.x = 0.5;
+        helperGridxy.position.y = 0.5;
+        helperGridxy.material.transparent = true;
+        helperGridxy.material.opacity = 0.25;
+        helperGridxy.rotation.x = Math.PI / 2;
+        helperGridxy.visible = true;
+        helperGridyz = new THREE.GridHelper(1, 10, 0xFFFFFF, 0xFFFFFF);
+        helperGridyz.position.y = 0.5;
+        helperGridyz.position.z = 0.5;
+        helperGridyz.material.transparent = true;
+        helperGridyz.material.opacity = 0.25;
+        helperGridyz.rotation.x = Math.PI / 2;
+        helperGridyz.rotation.z = Math.PI / 2;
+        helperGridyz.visible = true;
+        helperGridxz = new THREE.GridHelper(1, 10, 0xFFFFFF, 0xFFFFFF);
+        helperGridxz.position.x = 0.5;
+        helperGridxz.position.z = 0.5;
+        helperGridxz.material.transparent = true;
+        helperGridxz.material.opacity = 0.25;
+        helperGridxz.visible = true;
+        helperAxes.visible = true;
+        stage.scene.add(helperAxes);
+        stage.scene.add(helperGridxy);
+        stage.scene.add(helperGridyz);
+        stage.scene.add(helperGridxz);
+
+        stage.scene.fog = new THREE.Fog(SCENE.FOG_COLOR, SCENE.FOG_NEAR, SCENE.FOG_FAR);
+
+        if (initData.coloringRule) {
+            applyColoringRule(initData.coloringRule);
+            xAxisName = initData.speciesNames?.[0] || 'Species 1';
+            yAxisName = initData.speciesNames?.[1] || 'Species 2';
+            zAxisName = initData.speciesNames?.[2] || 'Species 3';
+        }
+
+        const labelX = createAxisLabel(xAxisName, { x: 1.1, y: 0.05, z: 0.05 });
+        const labelY = createAxisLabel(yAxisName, { x: 0.05, y: 1.1, z: 0.05 });
+        const labelZ = createAxisLabel(zAxisName, { x: 0.05, y: 0,   z: 1.1  });
+        stage.scene.add(labelX);
+        stage.scene.add(labelY);
+        stage.scene.add(labelZ);
+
+        const minLabel = createAxisLabel('0.00', { x: 0, y: 0, z: 0 });
+        stage.scene.add(minLabel);
+
+        stage.camera.controls.addEventListener('change', requestRender);
+        if (!resizeListening) {
+            window.addEventListener('resize', requestRender);
+            resizeListening = true;
+        }
+
+        ready = true;
+        capsulesDirty = latestBacteria !== null;
+        requestRender();
+    }
+```
+
+A change of colours also refreshes the axis labels on the next frame.
+
+``` {.javascript #phase-colours}
+    function applyColoringRule(rule) {
+        Object.entries(rule).forEach(([species, color]) => {
+            setBacterialColor(species, color);
+        });
+        updateScaleLabels = true;
+        capsulesDirty = true;
+        requestRender();
+    }
+```
+
+The labels are redrawn only when one of the maxima changed (compared by value).
+
+``` {.javascript #phase-render}
+    function renderFrame() {
+        if (!ready) return;
+
+        if (capsulesDirty && latestBacteria) {
+            capsulesDirty = false;
+            const newMaxs = updateCapsulesPCA(latestBacteria, THREE, capsules, capsuleVisibility, CONFIG.PHASE_PORTRAIT.CAPSULE_SCALE);
+
+            if (newMaxs) {
+                const changed = !maxConcentrations ||
+                    newMaxs.some((v, i) => v !== maxConcentrations[i]);
+
+                if (changed) {
+                    maxConcentrations = newMaxs.slice();
+                    updateScaleLabels = true;
+                }
+            }
+        }
+
+        if (updateScaleLabels && maxConcentrations) {
+            updateAxesLabels(maxConcentrations);
+            updateScaleLabels = false;
+        }
+
+        stage.renderer.render(stage.scene, stage.camera);
+    }
+```
+
+Axis labels are billboard sprites: text drawn on a small canvas, used as the texture of a sprite
+that always faces the camera, scaled to keep the canvas's 4 : 1 aspect ratio.
+
+``` {.javascript #phase-labels}
+    function updateAxesLabels(maxConcentrations) {
+        if (spriteX_max) stage.scene.remove(spriteX_max);
+        if (spriteY_max) stage.scene.remove(spriteY_max);
+        if (spriteZ_max) stage.scene.remove(spriteZ_max);
+
+        spriteX_max = createAxisLabel(maxConcentrations[0].toFixed(2), { x: 1.00, y: 0, z: 0 });
+        stage.scene.add(spriteX_max);
+
+        spriteY_max = createAxisLabel(maxConcentrations[1].toFixed(2), { x: 0, y: 1.00, z: 0 });
+        stage.scene.add(spriteY_max);
+
+        spriteZ_max = createAxisLabel(maxConcentrations[2].toFixed(2), { x: 0, y: 0, z: 1.00 });
+        stage.scene.add(spriteZ_max);
+    }
+
+    function createAxisLabel(text, position) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 256;
+        canvas.height = 64;
+        const ctx = canvas.getContext('2d');
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.font = 'bold 50px sans-serif';
+        ctx.fillStyle = 'white';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+
+        const texture = new THREE.CanvasTexture(canvas);
+        const material = new THREE.SpriteMaterial({ map: texture, depthTest: false });
+        const sprite = new THREE.Sprite(material);
+
+        sprite.scale.set(0.25, 0.0625, 1);
+        sprite.position.set(position.x, position.y, position.z);
+
+        return sprite;
+    }
+```
+
+## Rendering modules
+
+### Libraries
+
+three.js, its orbit controls, and Chart.js with all its components registered.
+
+``` {.javascript #render-vendor}
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { Chart, registerables } from 'chart.js';
+
+Chart.register(...registerables);
+
+export { THREE, OrbitControls, Chart };
+```
+
+### The stage
+
+`setupStage` creates (or, at a new run, replaces) a scene, a WebGL renderer filling the window,
+and a perspective camera with orbit controls (no damping, no auto-rotation, panning in screen
+space, zoom limited to the configured distances). The stage object is sealed so a typo cannot add
+a property. `createRenderScheduler` is the render-on-demand mechanism: it returns a function that
+schedules one drawing for the next animation frame, however often it is called before that
+frame. `clearStage` disposes of the old meshes and renderer when a run is restarted.
+
+``` {.javascript #render-stage}
+export function setupStage(SCENE, THREE, OrbitControls, stage, mesh, capsules) {
+    if (stage && Object.keys(stage).length > 0) {
+        clearStage(stage, mesh, capsules);
+    }
+
+    stage.scene    = new THREE.Scene();
+    stage.renderer = createRenderer(THREE);
+    stage.camera   = createCamera(SCENE, THREE, OrbitControls, stage.renderer.domElement);
+
+    Object.seal(stage);
+    Object.preventExtensions(stage);
+
+    return stage;
+}
+
+export function createRenderScheduler(renderFrame) {
+    let scheduled = false;
+    const run = () => {
+        scheduled = false;
+        renderFrame();
+    };
+    return () => {
+        if (!scheduled) {
+            scheduled = true;
+            requestAnimationFrame(run);
+        }
+    };
+}
+
+function createRenderer(THREE, ratio = 1) {
+    const renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        preserveDrawingBuffer: true,
+    });
+
+    renderer.setSize(window.innerWidth * ratio, window.innerHeight * ratio, false);
+
+    renderer.domElement.style.width   = '100vw';
+    renderer.domElement.style.height  = '100vh';
+    renderer.domElement.style.display = 'block';
+
+    document.body.appendChild(renderer.domElement);
+
+    return renderer;
+}
+
+function createCamera(SCENE, THREE, OrbitControlsClass, domElement) {
+    const camera = new THREE.PerspectiveCamera(
+        SCENE.CAMERA_FOV,
+        window.innerWidth / window.innerHeight,
+        SCENE.CAMERA_NEAR,
+        SCENE.CAMERA_FAR,
+    );
+
+    camera.position.set(
+        SCENE.CAMERA_POSITION.x,
+        SCENE.CAMERA_POSITION.y,
+        SCENE.CAMERA_POSITION.z,
+    );
+
+    camera.lookAt(
+        SCENE.CAMERA_LOOKAT.x,
+        SCENE.CAMERA_LOOKAT.y,
+        SCENE.CAMERA_LOOKAT.z,
+    );
+
+    camera.controls = createControls(camera, domElement, SCENE, OrbitControlsClass);
+
+    return camera;
+}
+
+function createControls(camera, domElement, SCENE, OrbitControlsClass) {
+    const controls = new OrbitControlsClass(camera, domElement);
+
+    controls.enableDamping     = false;
+    controls.autoRotate        = false;
+    controls.screenSpacePanning = true;
+
+    controls.maxDistance = SCENE.CONTROLS_MAX_DISTANCE;
+    controls.minDistance = SCENE.CONTROLS_MIN_DISTANCE;
+
+    controls.target.set(
+        SCENE.CAMERA_LOOKAT.x,
+        SCENE.CAMERA_LOOKAT.y,
+        SCENE.CAMERA_LOOKAT.z,
+    );
+
+    return controls;
+}
+
+function clearStage(stage, mesh, capsules) {
+    if (mesh) {
+        stage.scene.remove(mesh);
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+    }
+
+    if (capsules) {
+        capsules.forEach(capsule => {
+            stage.scene.remove(capsule);
+            capsule.geometry.dispose();
+            capsule.material.dispose();
+        });
+    }
+
+    if (stage.renderer?.domElement?.parentNode) {
+        stage.renderer.domElement.parentNode.removeChild(stage.renderer.domElement);
+        stage.renderer.dispose();
+    }
+
+    stage.camera   = null;
+    stage.scene    = null;
+    stage.renderer = null;
+}
+```
+
+### Cell colours
+
+The colour of a cell is the sum, over its intracellular species, of the species' colour weighted
+by the concentration times the species' intensity; each channel is rounded and capped to
+0–255, as three.js parses a CSS `rgb()` colour (the values are set directly, without building and
+parsing a string), and the opacity is half the weighted sum of the `a` (opacity) channels. The scratch
+object is reused for every cell, so colouring allocates nothing. A cell's outline is its colour at
+one tenth of the brightness.
+
+Capsule geometries are built once, for every whole length from 1 to 29 µm (with radius 0.5 and a
+slightly larger wireframe outline), and shared by all capsules.
+
+``` {.javascript #render-geometries}
+const coloringRule = {};
+
+export const setBacterialColor = (species, color) => {
+    coloringRule[species] = color;
+};
+
+const channel = (value) => Math.min(255, Math.max(0, Math.round(value))) / 255;
+
+const rgba = { r: 0, g: 0, b: 0, opacity: 0 };
+
+const getColor = (cytoplasmConcentrations) => {
+    let red = 0;
+    let green = 0;
+    let blue = 0;
+    let opacity = 0;
+    for (const species in cytoplasmConcentrations) {
+        const rule = coloringRule[species];
+        const weight = cytoplasmConcentrations[species] * rule.intensity;
+        red     += rule.r * weight;
+        green   += rule.g * weight;
+        blue    += rule.b * weight;
+        opacity += rule.a * weight;
+    }
+    rgba.r = channel(red);
+    rgba.g = channel(green);
+    rgba.b = channel(blue);
+    rgba.opacity = opacity / 2;
+    return rgba;
+};
+
+export function populateMapCaches(BACTERIUM, THREE, capsuleGeometryCache, edgesGeometryCache) {
+    const capSeg    = BACTERIUM.CAP_SEGMENTS;
+    const radialSeg = BACTERIUM.RADIAL_SEGMENTS;
+
+    for (let length = 1; length < 30; length++) {
+        const geometry = new THREE.CapsuleGeometry(0.5, length, capSeg, radialSeg);
+        capsuleGeometryCache.set(length, geometry);
+
+        const scaledGeometry = geometry.clone();
+        scaledGeometry.scale(
+            BACTERIUM.WIREFRAME_SCALE,
+            BACTERIUM.WIREFRAME_SCALE,
+            BACTERIUM.WIREFRAME_SCALE,
+        );
+
+        const wireframeGeometry = new THREE.EdgesGeometry(scaledGeometry);
+        edgesGeometryCache.set(length, wireframeGeometry);
+    }
+}
+
+export function updateCapsuleColor(capsule, THREE, cytoplasmConcentrations) {
+    const { r, g, b, opacity } = getColor(cytoplasmConcentrations);
+    capsule.material.color.setRGB(r, g, b, THREE.SRGBColorSpace);
+    capsule.material.opacity = opacity;
+    capsule.children[0].material.color.copy(capsule.material.color).multiplyScalar(0.1);
+    capsule.renderOrder = 0;
+}
+```
+
+### The pool of capsules
+
+A pool of twice `INITIAL_POOL_SIZE` (4000) capsule meshes is created once; they start with the
+shared geometry of the shortest length, and only their materials are per capsule, for the
+per-cell colour. Each frame, every capsule is hidden and then the first $n$ are placed, rotated,
+given the geometry of their length and coloured, one per cell.
+
+``` {.javascript #capsules-pool}
+import { populateMapCaches, updateCapsuleColor, setBacterialColor } from './geometries.js';
+
+export { setBacterialColor };
+
+const capsuleGeometryCache = new Map();
+const edgesGeometryCache = new Map();
+
+export function setupCapsulePool(stage, BACTERIUM, THREE, capsules) {
+    const poolSize = BACTERIUM.INITIAL_POOL_SIZE * 2;
+
+    if (capsuleGeometryCache.size === 0) {
+        populateMapCaches(BACTERIUM, THREE, capsuleGeometryCache, edgesGeometryCache);
+    }
+
+    while (capsules.length < poolSize) {
+        const capsuleMaterial = new THREE.MeshBasicMaterial();
+        capsuleMaterial.transparent = true;
+        const capsule = new THREE.Mesh(capsuleGeometryCache.get(1), capsuleMaterial);
+
+        const wireframeMaterial = new THREE.LineBasicMaterial({});
+        const wireframe = new THREE.LineSegments(edgesGeometryCache.get(1), wireframeMaterial);
+
+        capsule.add(wireframe);
+        capsules.push(capsule);
+    }
+
+    capsules.forEach(capsule => {
+        stage.scene.add(capsule);
+    });
+
+    return capsules;
+}
+```
+
+``` {.javascript #capsules-update}
+export function updateCapsules(bacteriaData, THREE, capsules, capsuleVisibility) {
+    let activeCount = 0;
+    capsules.forEach(capsule => {
+        capsule.visible = false;
+    });
+
+    if (!bacteriaData || bacteriaData.length === 0 || capsuleVisibility === false) {
+        return;
+    }
+
+    bacteriaData.forEach(bacterium => {
+        const capsule = capsules[activeCount++];
+
+        const { x, y,
+            angle,
+            longAxis,
+            cytoplasmConcentrations } = bacterium;
+
+        capsule.position.set(x, y, 0);
+        capsule.rotation.z = angle * Math.PI;
+        updateCapsuleGeometry(capsule, longAxis);
+        updateCapsuleColor(capsule, THREE, cytoplasmConcentrations);
+
+        capsule.visible = true;
+    });
+}
+```
+
+The phase-portrait version keeps the running maxima of the first three species and the previous
+position of every cell in phase space (by id), from which a capsule's direction is computed. A
+displacement too small to define a direction keeps the previous orientation, so that cells at rest
+do not jitter. `resetPCAs` forgets both at the start of every run: a new run reuses the cell ids of
+the trajectory file, and without the reset a cell's first direction would be measured from where
+it was at the end of the previous run.
+
+``` {.javascript #capsules-phase}
+let PCAmaxs = [0, 0, 0];
+const previousPCAPositions = new Map();
+
+export function resetPCAs() {
+    PCAmaxs = [0, 0, 0];
+    previousPCAPositions.clear();
+}
+
+export function updateCapsulesPCA(bacteriaData, THREE, capsules, capsuleVisibility, capsuleScale) {
+    let activeCount = 0;
+    capsules.forEach(capsule => {
+        capsule.visible = false;
+    });
+
+    if (!bacteriaData || bacteriaData.length === 0 || capsuleVisibility === false) {
+        return;
+    }
+
+    const allPCA = bacteriaData.map(b => {
+        const vals = Object.values(b.cytoplasmConcentrations);
+        return [vals[0], vals[1], vals[2]];
+    });
+
+    const newPCAmaxs = [0, 1, 2].map(i => Math.max(...allPCA.map(p => p[i])));
+    for (let i = 0; i < 3; i++) {
+        PCAmaxs[i] = Math.max(PCAmaxs[i], newPCAmaxs[i]);
+    }
+
+    const yAxis = new THREE.Vector3(0, 1, 0);
+
+    bacteriaData.forEach((bacterium, idx) => {
+        const capsule = capsules[activeCount++];
+
+        const { id, longAxis, cytoplasmConcentrations } = bacterium;
+
+        const raw = allPCA[idx];
+
+        const xPCA = PCAmaxs[0] > 0 ? raw[0] / PCAmaxs[0] : 0;
+        const yPCA = PCAmaxs[1] > 0 ? raw[1] / PCAmaxs[1] : 0;
+        const zPCA = PCAmaxs[2] > 0 ? raw[2] / PCAmaxs[2] : 0;
+
+        capsule.position.set(xPCA, yPCA, zPCA);
+        capsule.scale.set(capsuleScale, capsuleScale, capsuleScale);
+
+        const prev = previousPCAPositions.get(id);
+        if (prev) {
+            const dx = xPCA - prev.x;
+            const dy = yPCA - prev.y;
+            const dz = zPCA - prev.z;
+            const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 1e-9) {
+                const dir = new THREE.Vector3(dx / len, dy / len, dz / len);
+                capsule.quaternion.setFromUnitVectors(yAxis, dir);
+            }
+        } else {
+            const motherId = bacterium.parentId;
+            if (motherId !== null && motherId !== undefined) {
+                const motherPrev = previousPCAPositions.get(motherId);
+                if (motherPrev) {
+                    const dx = xPCA - motherPrev.x;
+                    const dy = yPCA - motherPrev.y;
+                    const dz = zPCA - motherPrev.z;
+                    const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    if (len > 1e-9) {
+                        const dir = new THREE.Vector3(dx / len, dy / len, dz / len);
+                        capsule.quaternion.setFromUnitVectors(yAxis, dir);
+                    }
+                }
+            }
+        }
+        previousPCAPositions.set(id, { x: xPCA, y: yPCA, z: zPCA });
+
+        updateCapsuleGeometry(capsule, longAxis);
+        updateCapsuleColor(capsule, THREE, cytoplasmConcentrations);
+
+        capsule.visible = true;
+    });
+
+    return PCAmaxs;
+}
+```
+
+The cached geometries exist for the whole lengths 1–29; a capsule switches to the shared geometry
+of its rounded length. The geometries are shared, so they must never be disposed here: that would
+free GPU buffers that other capsules still use.
+
+``` {.javascript #capsules-geometry}
+function updateCapsuleGeometry(capsule, longAxis) {
+    const length = Math.min(29, Math.max(1, Math.round(longAxis)));
+    const newGeometry = capsuleGeometryCache.get(length);
+
+    if (capsule.geometry !== newGeometry) {
+        capsule.geometry = newGeometry;
+        capsule.children[0].geometry = edgesGeometryCache.get(length);
+    }
+}
+```
+
+### The surface of the field
+
+A plane of $W \times H$ vertices — one per grid node — whose height and colour follow the
+concentration at the node. It is rotated by π about the z axis, which undoes the engine's
+mirrored x axis ([cell to grid node](engine-signalling.qmd#from-a-cell-centroid-to-a-grid-node)) so
+that the surface lies under the cells. The colour function maps a value onto three phase-shifted
+sines (red, green, blue), a cyclic rainbow; the colour-scale slider sets how fast it cycles.
+
+``` {.javascript #render-mesh}
+let WIDTH;
+let HEIGHT;
+let dx;
+
+function createMesh(THREE, GRID) {
+    WIDTH = GRID.WIDTH;
+    HEIGHT = GRID.HEIGHT;
+    dx = GRID.dx;
+
+    const geometry = new THREE.PlaneGeometry(
+        (WIDTH - 1) * dx,
+        (HEIGHT - 1) * dx,
+        WIDTH - 1,
+        HEIGHT - 1
+    );
+
+    const material = new THREE.MeshBasicMaterial({
+        wireframeLinewidth: 1,
+        vertexColors: true,
+        transparent: true,
+        side: THREE.DoubleSide,
+        opacity: 0.7,
+    });
+
+    const numVertices = WIDTH * HEIGHT;
+    const initialColors = new Float32Array(numVertices * 3);
+    geometry.setAttribute('color', new THREE.BufferAttribute(initialColors, 3));
+
+    const surfaceMesh = new THREE.Mesh(geometry, material);
+    surfaceMesh.renderOrder = 1;
+    return surfaceMesh;
+}
+
+export function setupMesh(stage, THREE, GRID) {
+    const surfaceMesh = createMesh(THREE, GRID);
+    surfaceMesh.position.set(0, 0, 0);
+    surfaceMesh.rotation.z = Math.PI;
+    stage.scene.add(surfaceMesh);
+    surfaceMesh.visible = false;
+
+    return surfaceMesh;
+}
+
+export const calculateColor = (concentration) => ({
+    r: (Math.sin(concentration) + 1) / 2,
+    g: (Math.sin(concentration - (2 * Math.PI / 3)) + 1) / 2,
+    b: (Math.sin(concentration - (4 * Math.PI / 3)) + 1) / 2,
+});
+
+export function updateSurfaceMesh(surfaceMesh, concentrationData, heightMultiplier, translation, colorMultiplier) {
+    const positions = surfaceMesh.geometry.attributes.position.array;
+    const colorsAttribute = surfaceMesh.geometry.attributes.color;
+
+    for (let y = 0; y < HEIGHT; y++) {
+        for (let x = 0; x < WIDTH; x++) {
+            const idx = y * WIDTH + x;
+            const bufferIndex = 3 * idx;
+
+            const height = concentrationData[idx];
+            positions[bufferIndex + 2] = height * heightMultiplier + translation;
+
+            const { r, g, b } = calculateColor(height * colorMultiplier);
+            colorsAttribute.array[bufferIndex] = r;
+            colorsAttribute.array[bufferIndex + 1] = g;
+            colorsAttribute.array[bufferIndex + 2] = b;
+        }
+    }
+
+    surfaceMesh.geometry.attributes.position.needsUpdate = true;
+    surfaceMesh.geometry.attributes.color.needsUpdate = true;
+}
+```
+
+### The plot
+
+A line chart with one dataset per species in the species' colour; each update shows the last 500
+frames of the histories and refreshes the colours.
+
+``` {.javascript #render-plot}
+import { createPlotOptions } from './plotOptions.js';
+
+const PLOT_WINDOW = 500;
+
+const cssColor = (color) => `rgba(${color.r}, ${color.g}, ${color.b}, 0.9)`;
+
+export function setupPlot(Chart, vars, coloringRule) {
+    const plotContainer = document.getElementById('plot-overlay');
+    plotContainer.innerHTML = '';
+
+    const canvas = document.createElement('canvas');
+    canvas.width = plotContainer.clientWidth;
+    canvas.height = plotContainer.clientHeight;
+    plotContainer.appendChild(canvas);
+
+    return new Chart(canvas.getContext('2d'), {
+        type: 'line',
+        data: {
+            labels: [],
+            datasets: generateDatasets(vars.int, coloringRule),
+        },
+        options: createPlotOptions(),
+    });
+}
+
+function generateDatasets(intVars, colorRule) {
+    return Object.keys(intVars).map((species) => ({
+        label: species,
+        data: [],
+        borderColor: cssColor(colorRule[species]),
+        backgroundColor: cssColor(colorRule[species]),
+        borderWidth: 2.5,
+        fill: false,
+        tension: 0.1,
+        pointRadius: 0,
+        order: 0,
+    }));
+}
+
+export function updatePlot(data, chart, colorRule) {
+    if (!data) return;
+
+    const means = data[0];
+    const numberOfSpecies = means.length - 1;
+
+    const end = means[0].length;
+    const start = Math.max(0, end - PLOT_WINDOW);
+    const visible = means.map((series) => series.slice(start, end));
+
+    chart.data.labels = visible[0];
+    for (let i = 0; i < numberOfSpecies; i++) {
+        chart.data.datasets[i].data = visible[i + 1];
+    }
+
+    if (colorRule) {
+        for (const dataset of chart.data.datasets) {
+            const color = colorRule[dataset.label];
+            if (color) {
+                dataset.borderColor = cssColor(color);
+                dataset.backgroundColor = cssColor(color);
+            }
+        }
+    }
+
+    chart.update();
+}
+```
+
+The chart options: white axes and labels on the black page, no animation, the legend on the
+right; datasets labelled `±SD` (standard-deviation bands, which this version does not draw) are
+filtered from the legend and the tooltips.
+
+``` {.javascript #render-plot-options}
+export function createPlotOptions() {
+    const axisTextColor = "rgb(255, 255, 255)";
+    const gridColor = "rgba(255, 255, 255, 0.4)";
+
+    return {
+        responsive: false,
+        maintainAspectRatio: false,
+        animation: {
+            duration: 0
+        },
+        plugins: {
+            title: {
+                display: true,
+                text: "Average intracellular concentrations",
+                color: axisTextColor,
+                font: {
+                    size: 16
+                }
+            },
+            legend: {
+                position: 'right',
+                labels: {
+                    color: axisTextColor,
+                    font: {
+                        family: 'Arial',
+                        size: 12
+                    },
+                    filter: function(item) {
+                        return item.text !== '' && !item.text.includes('±SD');
+                    }
+                }
+            },
+            tooltip: {
+                callbacks: {
+                    label: function(context) {
+                        const label = context.dataset.label || '';
+                        const value = context.parsed.y;
+
+                        if (label.includes('±SD') || label === '') {
+                            return null;
+                        }
+
+                        return `${label}: ${value.toFixed(2)}`;
+                    }
+                }
+            }
+        },
+        scales: {
+            x: {
+                ticks: {
+                    color: axisTextColor,
+                    font: {
+                        family: 'Arial',
+                        size: 12
+                    }
+                },
+                grid: {
+                    display: false,
+                    color: gridColor
+                }
+            },
+            y: {
+                beginAtZero: false,
+                ticks: {
+                    color: axisTextColor,
+                    font: {
+                        family: 'Arial',
+                        size: 12
+                    }
+                },
+                grid: {
+                    display: true,
+                    color: gridColor
+                }
+            }
+        }
+    };
+}
+```
+
+## A test of the cell colours
+
+The rendering modules draw, and drawing is checked by looking. One piece of them is worth a test
+nonetheless: the [cell colours](#cell-colours). A cell's colour used to be made by building a CSS
+string `rgb(r, g, b)` for every cell in every frame and letting three.js parse it. The current
+code computes the three channels and sets them directly, which allocates nothing — a real saving
+with thousands of cells redrawn many times a second. But "the same colour" is subtler than it
+looks: parsing a CSS colour rounds each channel, clamps it to 0–255, and converts it from sRGB to
+three.js's linear working colour space. Getting any of the three wrong changes every picture
+slightly and silently.
+
+So the test keeps the previous implementation as the reference, and checks that the current one
+gives exactly the same colour, opacity and outline colour, compared with `Color.equals` (no
+tolerance), for 500 sets of concentrations drawn from a fixed-seed generator. The concentrations
+are chosen to exercise the edges: values large enough to saturate a channel above 255, and a 0/1
+flag such as a producer marker. It runs under Vitest in Node (`npx vitest run src/rendering`):
+three.js's `Color` is plain arithmetic, and the capsule is a stand-in with only the two materials
+`updateCapsuleColor` writes to, so no WebGL context is needed.
+
+``` {.javascript #test-colours-imports}
+import { describe, it, expect } from 'vitest';
+import * as THREE from 'three';
+import { setBacterialColor, updateCapsuleColor } from './geometries.js';
+```
+
+The reference: the previous implementation, which built a CSS `rgb()` string and let three.js
+parse it. The stand-in capsule has a material with a colour and an opacity, and one child (the
+outline) with a material colour.
+
+``` {.javascript #test-colours-previous}
+function previousColor(concentrations, rules) {
+    let r = 0, g = 0, b = 0, a = 0;
+    Object.keys(concentrations).forEach((s) => {
+        r += rules[s].r * concentrations[s] * rules[s].intensity;
+        g += rules[s].g * concentrations[s] * rules[s].intensity;
+        b += rules[s].b * concentrations[s] * rules[s].intensity;
+        a += rules[s].a * concentrations[s] * rules[s].intensity;
+    });
+    const color = new THREE.Color(`rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`);
+    return { color, opacity: a / 2, outline: color.clone().multiplyScalar(0.1) };
+}
+
+const makeCapsule = () => ({
+    material: { color: new THREE.Color(), opacity: 1 },
+    children: [{ material: { color: new THREE.Color() } }],
+});
+```
+
+``` {.javascript #test-colours-case}
+describe('capsule colours', () => {
+    it('match the previous CSS-string colouring exactly', () => {
+        const rules = {
+            S: { r: 0, g: 0, b: 255, a: 1, intensity: 0.002 },
+            R: { r: 0, g: 255, b: 0, a: 1, intensity: 0.0004 },
+            G: { r: 255, g: 0, b: 0, a: 1, intensity: 0.01 },
+            producer: { r: 255, g: 0, b: 255, a: 1, intensity: 0.5 },
+        };
+        Object.entries(rules).forEach(([s, c]) => setBacterialColor(s, c));
+        let seed = 1;
+        const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+        for (let i = 0; i < 500; i++) {
+            // includes values that saturate a channel above 255
+            const conc = { S: rand() * 300, R: rand() * 900, G: rand() * 600, producer: rand() < 0.5 ? 0 : 1 };
+            const capsule = makeCapsule();
+            updateCapsuleColor(capsule, THREE, conc);
+            const expected = previousColor(conc, rules);
+            expect(capsule.material.color.equals(expected.color)).toBe(true);
+            expect(capsule.material.opacity).toBe(expected.opacity);
+            expect(capsule.children[0].material.color.equals(expected.outline)).toBe(true);
+        }
+    });
+});
+```

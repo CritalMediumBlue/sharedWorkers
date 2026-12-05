@@ -1,0 +1,250 @@
+---
+title: "How this site is built"
+subtitle: "`tools/tangle.sh`, `.github/workflows/ci.yml`, `docs/filters/literate.lua`, `docs/assets/literate.html`, `docs/styles.scss`"
+---
+
+The program is written in these pages. The `.qmd` files under `docs/` are the source; the code
+files (the engine under `src/`, the batch runner under `scripts/`, the example circuits, the tests,
+the tools, the browser interface and this site's own filter and styles) are generated from them by
+[Entangled](https://entangled.github.io). The same pages, rendered by [Quarto](https://quarto.org),
+are this website. This chapter is the machinery that keeps the two in step.
+
+```{mermaid}
+flowchart LR
+  Q["docs/*.qmd"] -->|"tools/tangle.sh<br/>(Entangled)"| C["src/ scripts/ circuits/<br/>tests/ tools/ index.html …"]
+  Q -->|quarto render| S["docs/_site<br/>(this website)"]
+  C -->|npm test| T[tests]
+  C -->|npm run dev / build| A[browser interface]
+  C -->|npm run batch| B[batch runs]
+```
+
+## Changing the code
+
+Edit the chapter, never the code file, then tangle:
+
+```bash
+pip install entangled-cli==2.4.0     # once
+npm run tangle                       # = tools/tangle.sh
+npm test
+```
+
+A code block becomes part of a file in one of two ways. A block with a `file=` attribute **is** a
+file: its content, with every `<<name>>` reference replaced by the block of that name, is written to
+that path, relative to the `monolayer/` folder. A block with a `#name` identifier is a **named
+piece**, included wherever it is referenced; a second block with the same name continues it. Names
+are global across all chapters, so each one starts with the file it belongs to (`signalling-…`,
+`intra-…`, `unit-…`).
+
+Entangled is configured in `entangled.toml` to write the files **without marker comments**
+(`annotation = "naked"`), so the code is exactly what the chapters show. It contains almost no
+comments: what a comment would say is in the prose next to it. The price is that the direction is
+one-way. A change made directly in a code file is overwritten by the next tangle, and caught by
+[CI](#continuous-integration) before that.
+
+A typical change goes like this. To add a species property, say, find where the engine reads the
+existing ones ([The transport rates of a species](engine-signalling.qmd#the-transport-rates-of-a-species)),
+change that block and the prose around it, tangle, add a test to
+[the unit tests](tests.qmd#unit-tests-of-the-engine), and run `npm test` and
+`npm run baseline && npm run baseline:check`. If the baselines change, decide whether they should
+([Recording the baselines again](tests.qmd#recording-the-baselines-again)).
+
+## The tangle script
+
+Entangled is run with `--force`, because the clean-up below also rewrites the tangled files and
+Entangled would otherwise refuse to overwrite files that changed since it wrote them. Then, for every
+file named in a `file=` attribute of a chapter:
+
+- trailing whitespace is removed: Entangled indents the blank lines inside an indented block;
+- the file mode is set to 755 if the file starts with a shebang (`#!`), so scripts stay
+  executable, and to 644 otherwise.
+
+``` {.bash file=tools/tangle.sh}
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+entangled tangle --force
+grep -rhoE '\{\.[a-z]+ file=[^ }]+' docs --include='*.qmd' | sed 's/.* file=//' | sort -u |
+while read -r f; do
+  [ -f "$f" ] || continue
+  sed -i 's/[[:space:]]*$//' "$f"
+  if head -c2 "$f" | grep -q "^#!"; then chmod 755 "$f"; else chmod 644 "$f"; fi
+done
+```
+
+## Continuous integration {#continuous-integration}
+
+The workflow runs on every push and pull request to `main`, in the `monolayer/` folder. It is one
+job, in the order in which failures are cheapest to understand:
+
+1. install the exact dependencies of `package-lock.json`;
+2. run the [unit and contract tests](tests.qmd);
+3. tangle the chapters and fail if any committed code file differs from what the chapters say,
+   so the pages and the code can never drift apart;
+4. run the [regression baselines](tests.qmd#regression-baselines) and compare them with the
+   recorded ones, within a relative $10^{-12}$ because the runner's CPU may round `**` differently
+   from the machine that recorded them;
+5. build the browser interface.
+
+The workflow file lives at the top of the repository, outside `monolayer/`, because GitHub only
+reads workflows from there.
+
+``` {.yaml file=../.github/workflows/ci.yml}
+name: monolayer
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: monolayer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+
+      - name: Unit and contract tests
+        run: npm test
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install entangled-cli==2.4.0
+      - name: The code is what the chapters say
+        run: |
+          tools/tangle.sh
+          git diff --exit-code
+
+      - name: Regression baselines
+        run: |
+          node tools/run-baselines.mjs --out /tmp/baselines
+          node tools/compare-baselines.mjs tests/baselines/demo.json /tmp/baselines --tolerance 1e-12
+
+      - name: Browser interface builds
+        run: npm run build
+```
+
+## Reading the site locally
+
+```bash
+quarto preview docs        # live preview while writing
+quarto render docs         # the static site, in docs/_site/
+```
+
+`docs/_quarto.yml` sets the order of the chapters in the sidebar, the theme, and the two pieces
+below.
+
+## Presenting code blocks
+
+Two small pieces make the code blocks read as a literate program. A Lua filter runs before Quarto
+processes a page. A block with a `file=` attribute gets a header with its path. A named block gets
+the header «name», and a block that continues a name gets «name» += and a unique HTML id
+(name-2, name-3, …), so that a link to «name» goes to its first block. Quarto's own `filename`
+handling draws the headers.
+
+``` {.lua file=docs/filters/literate.lua}
+local seen = {}
+
+function CodeBlock(el)
+  local file = el.attributes["file"]
+  local id = el.identifier
+  if file then
+    el.attributes["filename"] = file
+    el.attributes["file"] = nil
+    el.classes:insert("literate-file")
+  elseif id ~= "" then
+    local n = (seen[id] or 0) + 1
+    seen[id] = n
+    el.attributes["data-block"] = id
+    if n == 1 then
+      el.attributes["filename"] = "«" .. id .. "»"
+    else
+      el.attributes["filename"] = "«" .. id .. "» +="
+      el.identifier = id .. "-" .. n
+    end
+    el.classes:insert("literate-block")
+  end
+  return el
+end
+```
+
+A script added to every page turns a line of code that is only a reference, `<<name>>`, into
+«name», linked to the block of that name when it is on the same page.
+
+``` {.html file=docs/assets/literate.html}
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  const reference = /^(\s*)<<([A-Za-z0-9_-]+)>>\s*$/;
+  for (const line of document.querySelectorAll("div.sourceCode pre code > span")) {
+    const match = reference.exec(line.textContent);
+    if (!match) { continue; }
+    const [, indent, name] = match;
+    const lineAnchor = line.querySelector("a[aria-hidden]");
+    line.textContent = "";
+    if (lineAnchor) { line.append(lineAnchor); }
+    line.append(indent);
+    const target = document.getElementById(name);
+    const link = document.createElement(target ? "a" : "span");
+    if (target) { link.href = `#${name}`; }
+    link.className = "noweb-ref";
+    link.textContent = `«${name}»`;
+    line.append(link);
+  }
+});
+</script>
+```
+
+## The look of the site
+
+The theme is Bootstrap's *cosmo* (light) or *darkly* (dark) with a few additions, shared with the
+[Rapier-for-bacteria](https://github.com/CritalMediumBlue/Rapier-for-bacteria) site. The two
+`/*-- scss:… --*/` lines are not comments but Quarto's section markers: variables go under
+`defaults`, CSS rules under `rules`.
+
+The text is set in Inter and the code in JetBrains Mono, both loaded from Google Fonts in
+`_quarto.yml`. Code is shown exactly as typed: the coding font's ligatures, which would turn `===`
+into ≡ or `=>` into ⇒, are switched off. The file and block headers get a rounded tab, file headers
+a tinted background and a document icon, and «name» references are italic and underlined with dots.
+
+``` {.scss file=docs/styles.scss}
+/*-- scss:defaults --*/
+$font-family-sans-serif: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+$font-family-monospace: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+$code-block-font-size: 0.82rem;
+
+/*-- scss:rules --*/
+body { font-feature-settings: "cv11", "ss01"; }
+
+pre, code { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+
+.code-with-filename .code-with-filename-file {
+  padding: 0.3rem 0.75rem;
+  border-radius: 0.4rem 0.4rem 0 0;
+}
+.code-with-filename .code-with-filename-file pre strong {
+  font-weight: 600;
+  font-size: 0.78rem;
+}
+.code-with-filename:has(pre.literate-file) .code-with-filename-file {
+  background: rgba(var(--bs-primary-rgb), 0.14);
+}
+.code-with-filename:has(pre.literate-file) .code-with-filename-file pre strong::before {
+  content: "📄 ";
+}
+
+.noweb-ref {
+  font-style: italic;
+  color: var(--bs-primary);
+  text-decoration: none;
+  border-bottom: 1px dotted currentColor;
+}
+a.noweb-ref:hover { border-bottom-style: solid; }
+```

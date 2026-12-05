@@ -1,0 +1,273 @@
+---
+title: "Reading the cell trajectories"
+subtitle: "`src/simulation/dataProcessor.js`, `src/simulation/trajectories.js`"
+---
+
+Nothing in this program moves a cell. Every position, length, orientation and lineage link comes
+from a trajectory file written by a mechanical simulation of the colony. This chapter is how that
+file is read: once, at the start of a run, into a compact form that every simulation steps through
+frame by frame.
+
+A trajectory file is one JSON object. Every key but one is a frame number, whose value is the list
+of cells in that frame; the key `lineage` maps every cell id to its mother's id (0 for a founder
+cell):
+
+```json
+{"1": [{"x": 3.99, "y": 166.12, "id": 1, "an": 0.46, "le": 3.7}, ...],
+ "2": [...], ...,
+ "lineage": {"1": 0, ...}}
+```
+
+`x` and `y` are the centre of the cell in µm, `an` its orientation as a fraction of π, and `le` the
+distance between the centres of its two end caps. This is the output format of
+[Rapier-for-bacteria](https://github.com/CritalMediumBlue/Rapier-for-bacteria); any program that
+writes it can drive this one.
+
+Two steps turn the file into what the engine needs. [`processFileData`](#parsing-the-file) converts
+units and conventions and measures the mean cell lifetime, which sets the duration of a frame.
+[`packTrajectories`](#packing-into-typed-arrays) stores the result in flat typed arrays, from which
+[`frameCells`](#the-cells-of-one-frame) rebuilds one frame at a time.
+
+## Parsing the file
+
+``` {.javascript file=src/simulation/dataProcessor.js}
+<<data-import>>
+
+<<data-process>>
+
+<<data-lifetime>>
+```
+
+The parser needs one setting, the y offset that moves the chamber onto the diffusion grid
+(`CONFIG.DATA.Y_OFFSET`, see [Configuration](engine-overview.qmd#configuration)). A caller with
+trajectories from another chamber passes its own offset as `options.yOffset`.
+
+``` {.javascript #data-import}
+import { CONFIG } from '../config.js';
+
+const FALLBACK_LIFETIME_FRAMES = 45;
+```
+
+Every frame becomes an array of plain cell objects `{ id, x, y, angle, longAxis }`. Four
+conversions happen here, and because they decide which grid node a cell couples to, they are part
+of the model:
+
+- `y` is shifted by the offset and rounded to 0.1 µm;
+- `x` is rounded to 0.1 µm;
+- `angle` (`an`, in units of π) is rounded to 1/50;
+- `longAxis` (`le`) is rounded to a whole micrometre.
+
+Only the rounded position enters the chemistry. With a grid spacing of 0.5 µm, the 0.1 µm
+rounding moves a cell to a neighbouring node only when its centre lies within 0.05 µm of the
+boundary between two nodes. Angle and length are carried into the saved frames, for display and
+analysis; the chemistry does not use them.
+
+Each cell object is sealed, so that a typo elsewhere cannot silently add a field. JSON objects keep
+integer keys in ascending order, so the frames arrive in order, followed by `lineage`, which is
+set aside. A file without a lineage cannot be simulated (daughters would have nothing to inherit),
+so that is an error.
+
+``` {.javascript #data-process}
+export function processFileData(fileContent, fallbackTitle = 'Unknown Title', { yOffset = CONFIG.DATA.Y_OFFSET } = {}) {
+    const data = JSON.parse(fileContent);
+    const bacteriaTimeSeries = [];
+    let bacteriaLineage;
+
+    for (const [key, cells] of Object.entries(data)) {
+        if (key === 'lineage') {
+            bacteriaLineage = cells;
+            continue;
+        }
+        bacteriaTimeSeries.push(cells.map((cell) => Object.seal({
+            id: cell.id,
+            y: Math.round((cell.y - yOffset) * 10) / 10,
+            x: Math.round(cell.x * 10) / 10,
+            angle: Math.round(cell.an * 50) / 50,
+            longAxis: Math.round(cell.le),
+        })));
+    }
+    if (!bacteriaLineage) throw new Error('The trajectory file has no "lineage" entry.');
+
+    const averageLifetime = meanLifetime(bacteriaTimeSeries, bacteriaLineage);
+    return { bacteriaTimeSeries, averageLifetime, bacteriaLineage, fileTitle: fallbackTitle || 'Unknown Title' };
+}
+```
+
+## The mean cell lifetime
+
+A mechanical simulation has no biological time: a frame is a number of solver steps. The engine
+gives a frame a duration by requiring that the cells in the trajectories divide exactly as often as
+the circuit says they grow:
+
+$$\Delta t_\text{frame} = \frac{\text{doubling time}}{\bar\tau},$$
+
+where the doubling time is the circuit's `DOUBLING_TIME_MINUTES` and $\bar\tau$ is the mean lifetime
+of a cell in frames, measured here. For the [demo trajectories](#the-demo-trajectories)
+$\bar\tau$ = 17.66 frames, so with a 45-minute doubling time a frame lasts 2.55 minutes.
+
+The lifetime is measured only over cells whose whole life is in the file: cells that have a
+recorded mother (they are not founders) **and** that are themselves the mother of a cell in the file
+(they divided before the last frame). For each such cell the first and last frame in which it
+appears are recorded; a cell present from frame $a$ to frame $b$ inclusive lives $b - a + 1$ frames.
+A warning is printed if the number of distinct ids in the frames differs from the number of lineage
+entries: cells can be born and removed between two snapshots, so this is a hint, not an error.
+
+If no complete lifetime can be measured (a file too short for any cell to be born and divide), the
+function warns and assumes 45 frames per generation, so that a short file can still be explored.
+
+``` {.javascript #data-lifetime}
+function meanLifetime(bacteriaTimeSeries, bacteriaLineage) {
+    const ids = new Set();
+    const mothers = new Set();
+    for (const frame of bacteriaTimeSeries) {
+        for (const { id } of frame) {
+            ids.add(id);
+            mothers.add(bacteriaLineage[id]);
+        }
+    }
+    if (ids.size !== Object.keys(bacteriaLineage).length) {
+        console.warn('The number of distinct cell ids in the frames differs from the number of lineage entries.');
+    }
+
+    const firstAndLast = new Map();
+    bacteriaTimeSeries.forEach((frame, f) => {
+        for (const { id } of frame) {
+            if (bacteriaLineage[id] === 0 || !mothers.has(id)) continue;
+            const span = firstAndLast.get(id);
+            if (span) span[1] = f;
+            else firstAndLast.set(id, [f, f]);
+        }
+    });
+
+    let sum = 0;
+    for (const [first, last] of firstAndLast.values()) sum += last - first + 1;
+    const average = sum / firstAndLast.size;
+
+    if (!(average >= 1)) {
+        console.warn(`No complete cell lifetime could be measured in the trajectory file; assuming ${FALLBACK_LIFETIME_FRAMES} frames per generation.`);
+        return FALLBACK_LIFETIME_FRAMES;
+    }
+    return average;
+}
+```
+
+::: {.callout-important}
+## The lifetime depends on the whole file
+
+Because $\bar\tau$ is measured over every frame of the file, a file cut to fewer frames gives a
+different $\bar\tau$, a different frame duration and therefore different results, even for the
+frames the two files share. Lives that start before the cut or end after it are not counted, so a
+short excerpt measures a shorter mean lifetime than the full file. To compare runs, use the same
+trajectory file for all of them, and simulate a range of its frames with the batch runner's
+`frames` setting instead of cutting the file.
+:::
+
+## Packing into typed arrays
+
+``` {.javascript file=src/simulation/trajectories.js}
+<<traj-plain-array>>
+
+<<traj-pack>>
+
+<<traj-frame-count>>
+
+<<traj-frame-cells>>
+```
+
+`processFileData` returns every cell of every frame as a separate JavaScript object: for a
+2000-frame file of 1750 cells, about 3.5 million objects and several hundred megabytes. In a browser
+all simulations of a tab share one JavaScript heap of a few gigabytes, so a few such copies would
+freeze the tab, and the batch runner would pay the same price once per thread.
+
+So the frames are packed into flat typed arrays, about 36 bytes per cell: the ids, the four
+coordinates, and an `offsets` array in which frame $f$ occupies entries `offsets[f]` …
+`offsets[f+1] − 1`. The browser's controller page parses a file once and sends the packed arrays to
+every simulation; the batch runner allocates them on a `SharedArrayBuffer`, so that all its threads
+read one copy. `allocate` is the hook for that; by default it creates ordinary typed arrays.
+
+``` {.javascript #traj-plain-array}
+const plainArray = (Type, length) => new Type(length);
+```
+
+Only the frames `[start, end)` are packed (all of them by default), and `firstFrame` records
+`start`. Cell ids must be integers, because they are stored in an `Int32Array`. The lineage becomes
+an array indexed by cell id whose value is the mother's id, with −1 for ids that have no entry. The
+mean lifetime and the title are carried along unchanged.
+
+``` {.javascript #traj-pack}
+export function packTrajectories(processed, { start = 0, end, allocate = plainArray } = {}) {
+    const series = processed.bacteriaTimeSeries;
+    const last = Math.min(end ?? series.length, series.length);
+    const frames = last - start;
+    if (frames <= 0) throw new Error(`Empty frame range [${start}, ${last})`);
+
+    const offsets = allocate(Int32Array, frames + 1);
+    offsets[0] = 0;
+    for (let f = 0; f < frames; f++) offsets[f + 1] = offsets[f] + series[start + f].length;
+    const cellCount = offsets[frames];
+    const ids = allocate(Int32Array, cellCount);
+    const xs = allocate(Float64Array, cellCount);
+    const ys = allocate(Float64Array, cellCount);
+    const angles = allocate(Float64Array, cellCount);
+    const longAxes = allocate(Float64Array, cellCount);
+    for (let f = 0; f < frames; f++) {
+        series[start + f].forEach((cell, i) => {
+            if (!Number.isInteger(cell.id)) throw new Error(`Cell ids must be integers (got ${cell.id})`);
+            const k = offsets[f] + i;
+            ids[k] = cell.id;
+            xs[k] = cell.x;
+            ys[k] = cell.y;
+            angles[k] = cell.angle;
+            longAxes[k] = cell.longAxis;
+        });
+    }
+
+    const lineageEntries = Object.entries(processed.bacteriaLineage);
+    const maxId = lineageEntries.reduce((m, [id]) => Math.max(m, Number(id)), 0);
+    const lineage = allocate(Int32Array, maxId + 1);
+    lineage.fill(-1);
+    for (const [id, parent] of lineageEntries) lineage[Number(id)] = parent;
+
+    return {
+        offsets, ids, xs, ys, angles, longAxes, lineage,
+        firstFrame: start,
+        averageLifetime: processed.averageLifetime,
+        fileTitle: processed.fileTitle,
+    };
+}
+```
+
+## The cells of one frame
+
+The number of packed frames, and the cells of packed frame $f$ (counted from the first packed
+frame), rebuilt as objects in the format `processFileData` produces. Rebuilding one frame per step
+costs far less than the step itself.
+
+``` {.javascript #traj-frame-count}
+export const frameCount = (trajectories) => trajectories.offsets.length - 1;
+```
+
+``` {.javascript #traj-frame-cells}
+export function frameCells(trajectories, f) {
+    const { offsets, ids, xs, ys, angles, longAxes } = trajectories;
+    const cells = [];
+    for (let k = offsets[f]; k < offsets[f + 1]; k++) {
+        cells.push({ id: ids[k], x: xs[k], y: ys[k], angle: angles[k], longAxis: longAxes[k] });
+    }
+    return cells;
+}
+```
+
+## Frame numbering
+
+The frames of a file are numbered from 1, and the series built here is indexed from 0, so series
+index $i$ is the file's frame $i + 1$. Runs start at series index 1 (the batch runner's
+`frames.start`, and the browser's first step), and a saved `frame_000260.json` is the state after
+260 steps, on series index 260.
+
+## The demo trajectories
+
+`data/demo-trajectories.json` (2.4 MB) is a 40-frame excerpt of a colony in the 100 × 60 µm chamber:
+977 cells in its first frame, 1179 in its last. It exists so that the examples, the tests and the
+regression baselines run without a large file. For real runs, generate a full trajectory file with
+Rapier-for-bacteria and point the batch runner or the browser at it.

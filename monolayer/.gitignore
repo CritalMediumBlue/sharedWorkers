@@ -1,2 +1,11 @@
-# Output of the headless batch runner (npm run batch)
+# Output of the batch runner and of the regression baselines
 batch-output/
+baseline-output/
+
+# Build output of the browser interface and of the website
+dist/
+docs/_site/
+docs/.quarto/
+
+# Entangled's record of the files it wrote
+.entangled/

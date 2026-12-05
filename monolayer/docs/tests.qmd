@@ -1,0 +1,1228 @@
+---
+title: "Tests and baselines"
+subtitle: "`vitest.config.mjs`, `src/simulation/simulation.test.js`, `tests/contract/diffusion.test.js`, `tools/run-baselines.mjs`, `tools/compare-baselines.mjs`"
+---
+
+A simulator you keep developing needs checks at three heights, because each one catches mistakes
+the others miss.
+
+1. **Unit tests** check single pieces of the engine against answers known in closed form: that the
+   reaction step is fourth-order Runge–Kutta, that a decaying species loses exactly what its decay
+   rate says, that a seed reproduces its random draws, that a bad circuit is refused with a message
+   naming what is wrong. They run in seconds and say exactly which piece broke.
+2. **Contract tests** check the one external dependency, the diffusion solver
+   [`handy-diffusion`](https://www.npmjs.com/package/handy-diffusion), as a black box in the regime
+   this engine uses it: strong sinks at single grid nodes, and the field read back at those same
+   nodes.
+3. **Regression baselines** run the whole engine on real trajectories and compare every saved frame
+   with a recorded run, by the SHA-256 of its exact bytes. They do not know what the right answer is;
+   they know what the answer *was*, and they fail on any change at all. That is what makes
+   refactoring safe: if the baselines still match byte for byte, nothing a result could see has
+   changed.
+
+```bash
+npm test                      # unit and contract tests, ~15 s
+npm run baseline              # run the baseline set into baseline-output/, ~1 min
+npm run baseline:check        # compare it with tests/baselines/demo.json
+```
+
+## The test runner
+
+The tests run under [Vitest](https://vitest.dev). It looks for `*.test.js` files in two places:
+beside the code they test, under `src/` (the engine's unit tests and a test of the
+[cell colours](browser-views.qmd#a-test-of-the-cell-colours)), and under `tests/`. Coverage is off
+unless asked for (`npx vitest run --coverage`, as text). The time limit per test is raised to 20 s,
+because the contract tests run thousands of solver steps on the full 200 × 120 grid.
+
+``` {.javascript file=vitest.config.mjs}
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+    test: {
+        include: ['src/**/*.test.js', 'tests/**/*.test.js'],
+        coverage: { enabled: false, provider: 'v8', reporter: ['text'] },
+        testTimeout: 20000,
+    },
+});
+```
+
+## Unit tests of the engine
+
+The engine's unit tests are one file beside the code, `src/simulation/simulation.test.js`. Each
+`describe` block is one property of the engine, and each section below is one block: what it
+claims, and why the claim matters.
+
+``` {.javascript file=src/simulation/simulation.test.js}
+<<unit-imports>>
+
+<<unit-fixtures>>
+
+<<unit-set-model>>
+
+<<unit-rk4>>
+
+<<unit-steady-state>>
+
+<<unit-independent-species>>
+
+<<unit-seeded>>
+
+<<unit-validation>>
+
+<<unit-reading>>
+
+<<unit-packed>>
+
+<<unit-time-steps>>
+
+<<unit-orphans>>
+
+<<unit-off-grid>>
+
+<<unit-doubling-time>>
+
+<<unit-examples>>
+```
+
+The tests reach into the engine at every level: the model state, a single reaction half step, the
+whole signalling step, the trajectory reader and the simulation manager.
+
+``` {.javascript #unit-imports}
+import { describe, it, expect } from 'vitest';
+import { readFileSync, readdirSync } from 'node:fs';
+import { setModel, parameters, intEquations, interiorManager, concentrationsState, orphanCount } from './intracellular/cytoplasmState.js';
+import { reactionHalfStep } from './intracellular/cytoplasmUpdater.js';
+import * as signalling from './signalling.js';
+import { createSeededMath, evaluateEquations, validateCircuit } from './equations.js';
+import { processFileData } from './dataProcessor.js';
+import { packTrajectories, frameCells, frameCount } from './trajectories.js';
+import { doublingTimeMinutes } from './stateManager.js';
+import { createBacteriumSystem, updateSimulation } from './simulationManager.js';
+import { CONFIG } from '../config.js';
+```
+
+### Small circuits and a small grid
+
+Most tests need a circuit small enough to solve by hand. `makeModel` is one intracellular species
+$G$ that decays at a given rate, $\mathrm{d}G/\mathrm{d}t = -\text{rate}\cdot G$ with $G(0) = 1$, and
+`quiet` is an extracellular species that is neither secreted nor taken up. `tag` is a parameter
+that does nothing but identify the model. `load` sets a model directly in the
+[model state](engine-state.qmd#setting-a-model), on a 4 × 3 grid, for tests that need no diffusion.
+
+Tests of the whole signalling step use a 20 × 12 grid of 0.5 µm (10 × 6 µm), `cell` places a cell,
+`total` is the number of molecules on a grid (concentration summed over nodes, times the area of
+a node), and `steps` are time steps for circuits that do not care about them.
+
+``` {.javascript #unit-fixtures}
+const config = { GRID: { WIDTH: 4, HEIGHT: 3 } };
+
+const quiet = { val: () => 0, eq: () => 0, diffusion: () => 40, uptake: () => 0 };
+
+const makeModel = (rate, tag) => ({
+    params: { rate, tag },
+    vars: {
+        int: { G: { val: () => 1, eq: (vars, params) => -params.rate * vars.int.G.val } },
+        ext: { S: quiet },
+    },
+});
+
+const load = ({ params, vars }, cells = [{ id: 1 }]) =>
+    setModel(params, vars, config, cells, Object.fromEntries(cells.map((c) => [c.id, 0])));
+
+const grid = { GRID: { WIDTH: 20, HEIGHT: 12, dx: 0.5 } };
+const cell = (id, x = 0, y = 0) => ({ id, x, y, angle: 0, longAxis: 2 });
+const total = (field) => field.reduce((a, b) => a + b, 0) * 0.5 * 0.5;
+const steps = { ODE_TIME_STEP: 1, ADI_TIME_STEP: 0.2 };
+```
+
+### Loading a circuit, again and again
+
+Three claims about [setting a model](engine-state.qmd#setting-a-model), all of which the browser
+relies on, since you can load circuits one after another and reset a run at any time:
+
+- loading a circuit **replaces** the previous one, parameters and equations alike;
+- the **same** circuit can be loaded again after it has run, and its cells start over from the
+  initial values. This is what *Reset* does. An earlier version of the engine wrote the
+  concentrations into the circuit's own `val` fields, replacing the initial-value functions with
+  numbers, so the second load failed with "val is not a function";
+- running a circuit **never changes** the circuit object it was given.
+
+``` {.javascript #unit-set-model}
+describe('setModel', () => {
+    it('replaces the previous model when a new one is loaded', () => {
+        load(makeModel(1, 'A'));
+        expect(parameters.tag).toBe('A');
+        load(makeModel(2, 'B'));
+        expect(parameters.tag).toBe('B');
+        expect(parameters.rate).toBe(2);
+        expect(intEquations.G({ int: { G: { val: 1 } } }, parameters)).toBe(-2);
+    });
+
+    it('can load the same circuit again after it has run (reset)', () => {
+        const model = makeModel(1, 'A');
+        Object.assign(model.params, steps);
+        const cells = [cell(1)];
+        signalling.setModel(model.params, model.vars, grid, cells, { 1: 0 });
+        signalling.updateSignallingCircuit(cells, 12, 20, 0.5, 1);
+        expect(interiorManager.G.get(1)).toBeLessThan(1);
+        expect(() => signalling.setModel(model.params, model.vars, grid, cells, { 1: 0 })).not.toThrow();
+        expect(interiorManager.G.get(1)).toBe(1);
+    });
+
+    it('never changes the circuit it was given', () => {
+        const model = makeModel(1, 'A');
+        const { val, eq } = model.vars.int.G;
+        const cells = [cell(1)];
+        signalling.setModel({ ...model.params, ...steps }, model.vars, grid, cells, { 1: 0 });
+        signalling.updateSignallingCircuit(cells, 12, 20, 0.5, 1);
+        expect(model.vars.int.G).toEqual({ val, eq });
+    });
+});
+```
+
+### The reaction step is fourth-order Runge–Kutta
+
+For $\mathrm{d}G/\mathrm{d}t = -rG$, one [RK4 step](engine-intracellular.qmd#the-rk4-step) of length
+$h$ multiplies $G$ by exactly the fourth-order Taylor polynomial of $e^{-rh}$:
+$1 + z + z^2/2 + z^3/6 + z^4/24$ with $z = -rh$. Ten steps with $r = 3$, $h = 0.1$ must reproduce
+the tenth power of that polynomial to twelve decimals. That pins the method: a second- or
+third-order method, or a mistake in one of the four stages, would differ in the fourth decimal
+already. The second assertion checks the result against the exact solution, to the accuracy RK4
+can give at this step size.
+
+``` {.javascript #unit-rk4}
+describe('RK4 reaction step', () => {
+    it('integrates exponential decay to RK4 accuracy', () => {
+        const rate = 3, h = 0.1;
+        load(makeModel(rate, 'decay'));
+        const positionMap = new Map([[1, 0]]);
+        for (let step = 0; step < 10; step++) reactionHalfStep(positionMap, h, concentrationsState);
+        const z = -rate * h;
+        const rk4 = (1 + z + z ** 2 / 2 + z ** 3 / 6 + z ** 4 / 24) ** 10;
+        expect(interiorManager.G.get(1)).toBeCloseTo(rk4, 12);
+        expect(interiorManager.G.get(1)).toBeCloseTo(Math.exp(-rate * h * 10), 4);
+    });
+});
+```
+
+### Skipping a converged diffusion solve changes nothing
+
+The engine stops solving the diffusion of a species once its field has stopped changing
+([why and how](engine-signalling.qmd#skipping-the-diffusion-once-it-has-converged)). That
+shortcut is only allowed if it is invisible. Two cells, one secreting and both taking up signal, are
+run for 60 s with the shortcut (tolerance $10^{-6}$) and without it (tolerance 0); the two fields must
+agree to a relative $10^{-5}$.
+
+The second test is the danger case: a parameter changes after the field has converged. If the
+engine kept skipping, the field would stay at the old steady state. After changing $D$ from 40 to 10
+it must move by more than 0.1 %.
+
+The producer flag is drawn by a counter, so that the first cell is the producer whichever order the
+engine creates the cells in.
+
+``` {.javascript #unit-steady-state}
+describe('diffusion at steady state', () => {
+    const cells = [cell(1, 1, 0), cell(2, -1.5, 1)];
+    const model = (tolerance) => {
+        let drawn = 0;
+        return {
+            params: { k: 30.6, q: 2.2, D: 40, ...steps, DIFFUSION_STEADY_TOLERANCE: tolerance },
+            vars: {
+                int: { producer: { val: () => (drawn++ === 0 ? 1 : 0), eq: () => 0 } },
+                ext: { S: { val: () => 0, eq: (v, p) => p.q * v.int.producer.val, diffusion: (p) => p.D, uptake: (p) => p.k } },
+            },
+        };
+    };
+    const run = (tolerance, seconds = 60) => {
+        const { params, vars } = model(tolerance);
+        signalling.setModel(params, vars, grid, cells, { 1: 0, 2: 0 });
+        const { concentrations } = signalling.updateSignallingCircuit(cells, 12, 20, 0.5, seconds);
+        return Float64Array.from(concentrations.S.conc);
+    };
+    const maxRelativeDifference = (a, b) =>
+        Math.max(...a.map((v, i) => Math.abs(v - b[i]))) / Math.max(...b.map(Math.abs));
+
+    it('gives the same field as diffusing at every step', () => {
+        expect(maxRelativeDifference(run(1e-6), run(0))).toBeLessThan(1e-5);
+    });
+
+    it('recomputes the field when a parameter changes', () => {
+        const before = run(1e-6);
+        signalling.setParameter('D', 10);
+        const { concentrations } = signalling.updateSignallingCircuit(cells, 12, 20, 0.5, 60);
+        expect(maxRelativeDifference(Float64Array.from(concentrations.S.conc), before)).toBeGreaterThan(1e-3);
+    });
+});
+```
+
+### Extracellular species are independent
+
+A circuit may have any number of extracellular species, each with its own
+[transport rates](engine-signalling.qmd#the-transport-rates-of-a-species). These tests use circuits
+with no intracellular species at all: one cell secreting 2 molecules per second of every species.
+
+- **Each species diffuses with its own coefficient.** A slow ($D = 5$) and a fast ($D = 80$)
+  species run together must give exactly the fields each gives when run alone, so nothing of one
+  species' solver set-up leaks into the other's. And at a node next to the cell, the slow species
+  must be more concentrated: it has spread less.
+- **Bulk decay removes signal at its rate everywhere.** With secretion $q$ and decay rate $k$, and
+  no uptake, the number of molecules obeys $\mathrm{d}N/\mathrm{d}t = q - kN$, so
+  $N(t) = q\,(1 - e^{-kt})/k$. After 20 s at $k = 0.1$ the grid must hold that to three decimals.
+  Without decay it must hold exactly $qt$.
+- **Transport rates are checked.** A negative diffusion coefficient or a non-numeric uptake stops the
+  run with the name of the species, instead of turning into a NaN deep in the solver.
+
+``` {.javascript #unit-independent-species}
+describe('extracellular species are independent', () => {
+    const cells = [cell(1)];
+    const species = (D, k, decay) => ({
+        val: () => 0, eq: () => 2, diffusion: () => D, uptake: () => k, ...(decay !== undefined && { decay: () => decay }),
+    });
+    const fields = (ext, seconds = 20) => {
+        signalling.setModel({ ...steps, DIFFUSION_STEADY_TOLERANCE: 0 }, { int: {}, ext }, grid, cells, { 1: 0 });
+        const { concentrations } = signalling.updateSignallingCircuit(cells, 12, 20, 0.5, seconds);
+        return Object.fromEntries(Object.entries(concentrations).map(([name, s]) => [name, Float64Array.from(s.conc)]));
+    };
+
+    it('each species diffuses with its own coefficient', () => {
+        const both = fields({ slow: species(5, 1), fast: species(80, 1) });
+        expect(both.slow).toEqual(fields({ slow: species(5, 1) }).slow);
+        expect(both.fast).toEqual(fields({ fast: species(80, 1) }).fast);
+        const node = 6 * 20 + 9;
+        expect(both.slow[node]).toBeGreaterThan(both.fast[node]);
+    });
+
+    it('a bulk decay rate removes signal everywhere at that rate', () => {
+        const k = 0.1, t = 20;
+        const decayed = total(fields({ S: species(40, 0, k) }, t).S);
+        expect(decayed / (2 * (1 - Math.exp(-k * t)) / k)).toBeCloseTo(1, 3);
+        expect(total(fields({ S: species(40, 0) }, t).S)).toBeCloseTo(2 * t, 8);
+    });
+
+    it('rejects a negative or non-numeric transport rate', () => {
+        expect(() => fields({ S: species(-1, 0) })).toThrow(/diffusion of extracellular species S/);
+        expect(() => fields({ S: species(40, NaN) })).toThrow(/uptake of extracellular species S/);
+    });
+});
+```
+
+### A seed reproduces a circuit's random draws
+
+A circuit's only source of randomness is `Math.random()`, which the engine replaces with a
+[seeded generator](engine-state.qmd#a-seeded-random-number-generator). The test circuit makes each
+cell a producer with probability `p`, the most common use. Four claims: the same seed gives the same
+draws; different seeds give different draws; reseeding restarts the sequence, as *Initialize* and
+*Reset* do in the browser; and the seeded `Math` is a separate object, so the global
+`Math.random` is untouched while every other `Math` function still works.
+
+``` {.javascript #unit-seeded}
+describe('seeded circuits', () => {
+    const circuit = `
+        window.vars = { int: { producer: { val: () => (Math.random() < window.params.p ? 1 : 0), eq: () => 0 } }, ext: {} };
+        window.params = { p: 0.5, TIME_SCALE_SECONDS: 1, ODE_TIME_STEP: 1, ADI_TIME_STEP: 0.2, DOUBLING_TIME_MINUTES: 45 };`;
+    const draw = (math, n = 50) => {
+        const { vars } = evaluateEquations(circuit, math);
+        return Array.from({ length: n }, () => vars.int.producer.val());
+    };
+
+    it('reproduces the same draws for the same seed', () => {
+        expect(draw(createSeededMath(42).math)).toEqual(draw(createSeededMath(42).math));
+    });
+
+    it('gives different draws for different seeds', () => {
+        expect(draw(createSeededMath(1).math)).not.toEqual(draw(createSeededMath(2).math));
+    });
+
+    it('restarts the sequence on reseed, as at Initialize and Reset', () => {
+        const seeded = createSeededMath(7);
+        const { vars } = evaluateEquations(circuit, seeded.math);
+        const first = Array.from({ length: 20 }, () => vars.int.producer.val());
+        seeded.reseed(7);
+        const second = Array.from({ length: 20 }, () => vars.int.producer.val());
+        expect(second).toEqual(first);
+    });
+
+    it('leaves the global Math.random untouched', () => {
+        const seeded = createSeededMath(3);
+        expect(seeded.math.random).not.toBe(Math.random);
+        expect(seeded.math.exp(1)).toBe(Math.E);
+    });
+});
+```
+
+### A broken circuit is refused, with a reason
+
+Since the engine runs any circuit, the first thing it does with one is
+[check it](engine-state.qmd#checking-a-circuit). A complete circuit passes. A circuit without
+engine settings is refused with **every** missing setting named, not just the first, so one error
+message is enough to fix the file. An extracellular species without `diffusion` and `uptake` is
+refused with both named. A parameter that is not a number is refused, because every parameter gets
+a slider in the browser. And the check is applied whenever a circuit file is evaluated, so no path
+into the engine skips it.
+
+``` {.javascript #unit-validation}
+describe('circuit validation', () => {
+    const settings = { TIME_SCALE_SECONDS: 1, ODE_TIME_STEP: 1, ADI_TIME_STEP: 0.2, DOUBLING_TIME_MINUTES: 45 };
+    const vars = { int: { G: { val: () => 0, eq: () => 0 } }, ext: { S: quiet } };
+
+    it('accepts a complete circuit', () => {
+        expect(() => validateCircuit(vars, settings)).not.toThrow();
+    });
+
+    it('names every missing engine setting', () => {
+        expect(() => validateCircuit(vars, {})).toThrow(/TIME_SCALE_SECONDS[\s\S]*ODE_TIME_STEP[\s\S]*ADI_TIME_STEP[\s\S]*DOUBLING_TIME_MINUTES/);
+    });
+
+    it('requires diffusion and uptake for every extracellular species', () => {
+        const { diffusion, uptake, ...bare } = quiet;
+        expect(() => validateCircuit({ int: {}, ext: { S: bare } }, settings)).toThrow(/vars\.ext\.S\.diffusion[\s\S]*vars\.ext\.S\.uptake/);
+    });
+
+    it('requires every parameter to be a number, because each gets a slider', () => {
+        expect(() => validateCircuit(vars, { ...settings, label: 'x' })).toThrow(/params\.label/);
+    });
+
+    it('is applied when a circuit file is evaluated', () => {
+        expect(() => evaluateEquations('window.vars = { int: {}, ext: {} }; window.params = {};', Math))
+            .toThrow(/DOUBLING_TIME_MINUTES/);
+    });
+});
+```
+
+### Reading a trajectory file
+
+A five-frame file small enough to check by eye. Cell 1 divides into 2 and 3 after frame 2; cell 2
+divides into 4 after frame 4.
+
+The first frame's cell checks the [conversions](engine-trajectories.qmd#parsing-the-file): $y$ =
+170.26 − 170 rounds to 0.3, $x$ = 0.04 to 0, the angle 0.511 to 0.52 (the nearest 1/50), the length
+3.6 to 4. With a y offset of 0 the same cell is at 170.3.
+
+The [mean lifetime](engine-trajectories.qmd#the-mean-cell-lifetime) counts only cells that are born
+in the file and divide in it. That is cell 2 alone: cell 1 is a founder, and cells 3 and 4 never
+divide. Cell 2 is present in frames 3 and 4, so the mean lifetime is 2 frames.
+
+``` {.javascript #unit-reading}
+describe('reading a trajectory file', () => {
+    const file = JSON.stringify({
+        1: [{ id: 1, x: 0.04, y: 170.26, an: 0.511, le: 3.6 }],
+        2: [{ id: 1, x: 0.1, y: 170.3, an: 0.5, le: 4.4 }],
+        3: [{ id: 2, x: 0, y: 170, an: 0, le: 2 }, { id: 3, x: 1, y: 170, an: 0, le: 2 }],
+        4: [{ id: 2, x: 0, y: 170, an: 0, le: 2 }, { id: 3, x: 1, y: 170, an: 0, le: 2 }],
+        5: [{ id: 4, x: 0, y: 170, an: 0, le: 2 }, { id: 3, x: 1, y: 170, an: 0, le: 2 }],
+        lineage: { 1: 0, 2: 1, 3: 1, 4: 2 },
+    });
+
+    it('applies the y offset and the rounding conventions', () => {
+        const { bacteriaTimeSeries } = processFileData(file, 't.json');
+        expect(bacteriaTimeSeries[0][0]).toEqual({ id: 1, x: 0, y: 0.3, angle: 0.52, longAxis: 4 });
+        expect(processFileData(file, 't.json', { yOffset: 0 }).bacteriaTimeSeries[0][0].y).toBe(170.3);
+    });
+
+    it('measures the mean lifetime over cells born and divided within the file', () => {
+        expect(processFileData(file, 't.json').averageLifetime).toBe(2);
+    });
+});
+```
+
+### Packed trajectories return exactly what was parsed
+
+[Packing](engine-trajectories.qmd#packing-into-typed-arrays) is a change of representation and
+must lose nothing: every frame comes back exactly as parsed, including an empty frame, with the
+lineage and lifetime carried along. A packed range is counted from its own first frame. And the
+packed form survives `structuredClone`, which is how the browser sends it to a worker.
+
+``` {.javascript #unit-packed}
+describe('packed trajectories', () => {
+    const processed = {
+        bacteriaTimeSeries: [
+            [{ id: 1, x: 0.1, y: -2.3, angle: 0.5, longAxis: 3 }],
+            [{ id: 1, x: 0.2, y: -2.2, angle: 0.52, longAxis: 4 }, { id: 2, x: 5.5, y: 1.1, angle: -0.3, longAxis: 2 }],
+            [],
+        ],
+        bacteriaLineage: { 1: 0, 2: 1 },
+        averageLifetime: 26.5,
+        fileTitle: 'test.json',
+    };
+
+    it('returns every frame exactly as parsed', () => {
+        const packed = packTrajectories(processed);
+        expect(frameCount(packed)).toBe(3);
+        processed.bacteriaTimeSeries.forEach((cells, f) => expect(frameCells(packed, f)).toEqual(cells));
+        expect(packed.lineage[1]).toBe(0);
+        expect(packed.lineage[2]).toBe(1);
+        expect(packed.averageLifetime).toBe(26.5);
+    });
+
+    it('packs a frame range, counted from its first frame', () => {
+        const packed = packTrajectories(processed, { start: 1, end: 2 });
+        expect(frameCount(packed)).toBe(1);
+        expect(frameCells(packed, 0)).toEqual(processed.bacteriaTimeSeries[1]);
+    });
+
+    it('survives structured cloning, as when sent to a worker', () => {
+        const copy = structuredClone(packTrajectories(processed));
+        expect(frameCells(copy, 1)).toEqual(processed.bacteriaTimeSeries[1]);
+    });
+});
+```
+
+### A frame is covered exactly by whole time steps
+
+A frame's duration is rarely a multiple of the time steps, and the
+[time stepping](engine-signalling.qmd#time-steps-come-from-the-circuit) has to cover it exactly:
+no more, no less. One cell secretes 2.2 molecules per second into a closed grid with no uptake, so
+after $t$ seconds the grid must hold exactly $2.2\,t$ molecules, however the steps fall.
+
+- An ODE step of 0.05 s, shorter than half an ADI step of 0.2 s, must still diffuse.
+- 1 s with an ODE step of 0.5 s, 1.4 s with steps of 1 and 0.3 s, and 101.59 s (an odd duration,
+  like a real frame's) must each come out exact.
+- A circuit without `ODE_TIME_STEP` must be refused by name.
+
+``` {.javascript #unit-time-steps}
+describe('time steps of a frame', () => {
+    const cells = [cell(1)];
+    const molecules = (seconds, odeStep, adiStep) => {
+        signalling.setModel(
+            { q: 2.2, ODE_TIME_STEP: odeStep, ADI_TIME_STEP: adiStep, DIFFUSION_STEADY_TOLERANCE: 0 },
+            { int: {}, ext: { S: { val: () => 0, eq: (v, p) => p.q, diffusion: () => 40, uptake: () => 0 } } },
+            grid, cells, { 1: 0 });
+        const { concentrations } = signalling.updateSignallingCircuit(cells, 12, 20, 0.5, seconds);
+        return total(concentrations.S.conc);
+    };
+
+    it('diffuses even when the ODE step is shorter than half an ADI step', () => {
+        expect(molecules(1, 0.05, 0.2)).toBeCloseTo(2.2, 10);
+    });
+
+    it('covers exactly the frame when the steps do not divide it', () => {
+        expect(molecules(1, 0.5, 0.2)).toBeCloseTo(2.2, 10);
+        expect(molecules(1.4, 1, 0.3)).toBeCloseTo(2.2 * 1.4, 10);
+        expect(molecules(101.59, 1, 0.2)).toBeCloseTo(2.2 * 101.59, 8);
+    });
+
+    it('rejects a missing time step', () => {
+        expect(() => molecules(1, undefined, 0.2)).toThrow(/ODE_TIME_STEP/);
+    });
+});
+```
+
+### A cell without a simulated parent starts from the initial values
+
+A cell can appear whose mother the engine never simulated, for example in the first frame of a
+range that does not start at the beginning of the file. Cell 2 here has mother 99, who never
+existed. It must start from the circuit's initial value (5), not from the NaN an undefined mother
+would give, and be [counted](engine-state.qmd#cells-without-a-simulated-parent).
+
+``` {.javascript #unit-orphans}
+describe('cells without a simulated parent', () => {
+    it('start from the initial condition instead of NaN', () => {
+        const first = [cell(1)];
+        const vars = { int: { G: { val: () => 5, eq: () => 0 } }, ext: { S: quiet } };
+        signalling.setModel(steps, vars, grid, first, { 1: 0, 2: 99 });
+        const later = [...first, cell(2, 2, 1)];
+        const { bacteriaDataUpdated } = signalling.updateSignallingCircuit(later, 12, 20, 0.5, 2);
+        expect(bacteriaDataUpdated.find((c) => c.id === 2).cytoplasmConcentrations.G).toBe(5);
+        expect(orphanCount()).toBe(1);
+    });
+});
+```
+
+### A cell outside the grid is kept, counted and flagged
+
+The test grid is 10 µm wide, so a cell at $x = -40$ µm is far outside it. It must not be dropped:
+it is [coupled to the nearest edge node](engine-signalling.qmd#cells-outside-the-grid), carries
+`offGrid: true` in the saved frame, and is counted. A cell on the grid carries no flag at all.
+
+``` {.javascript #unit-off-grid}
+describe('cells outside the grid', () => {
+    it('are coupled to the nearest edge node, counted and flagged', () => {
+        const cells = [cell(1), cell(2, -40, 0)];
+        const vars = { int: { G: { val: () => 1, eq: () => 0 } }, ext: { S: quiet } };
+        signalling.setModel(steps, vars, grid, cells, { 1: 0, 2: 0 });
+        const { bacteriaDataUpdated } = signalling.updateSignallingCircuit(cells, 12, 20, 0.5, 1);
+        expect(bacteriaDataUpdated.find((c) => c.id === 1).offGrid).toBeUndefined();
+        expect(bacteriaDataUpdated.find((c) => c.id === 2).offGrid).toBe(true);
+        expect(signalling.offGridCount()).toBe(1);
+    });
+});
+```
+
+### The doubling time is a setting of the circuit
+
+The [doubling time](engine-state.qmd#doubling-time-and-frame-duration) sets the duration of every
+frame, so it must come from one place: `DOUBLING_TIME_MINUTES`. It is required, with no silent
+default, and a zero is refused. And it does not depend on any other parameter, whatever that
+parameter is called: earlier versions of the engine derived it from a growth-rate parameter with a
+fixed name, which tied the engine to one particular circuit.
+
+``` {.javascript #unit-doubling-time}
+describe('doubling time', () => {
+    it('is read from DOUBLING_TIME_MINUTES', () => {
+        expect(doublingTimeMinutes({ DOUBLING_TIME_MINUTES: 30 })).toBe(30);
+    });
+
+    it('is required, with no silent default', () => {
+        expect(() => doublingTimeMinutes({})).toThrow(/DOUBLING_TIME_MINUTES/);
+        expect(() => doublingTimeMinutes({ DOUBLING_TIME_MINUTES: 0 })).toThrow(/DOUBLING_TIME_MINUTES/);
+    });
+
+    it('does not depend on any circuit parameter, whatever its name', () => {
+        expect(doublingTimeMinutes({ growthRate: 1, DOUBLING_TIME_MINUTES: 30 })).toBe(30);
+    });
+});
+```
+
+### Every example circuit runs
+
+Every circuit in `circuits/` must be valid and run three frames of the demo trajectories, from
+the first frame of the file and in the same order as the [batch runner](batch.qmd#one-run), with
+every intracellular and extracellular value finite at the end. A circuit added to `circuits/` is
+picked up by this test automatically, so an example can never silently stop working.
+
+``` {.javascript #unit-examples}
+describe('the example circuits', () => {
+    const folder = new URL('../../circuits/', import.meta.url);
+    const files = readdirSync(folder).filter((f) => f.endsWith('.js'));
+    const demo = processFileData(readFileSync(new URL('../../data/demo-trajectories.json', import.meta.url), 'utf8'), 'demo');
+    const packed = packTrajectories(demo, { start: 1, end: 4 });
+
+    it.each(files)('%s is a valid circuit and runs three frames without NaN', (file) => {
+        const seeded = createSeededMath(1);
+        const { vars, params } = evaluateEquations(readFileSync(new URL(file, folder), 'utf8'), seeded.math);
+        seeded.reseed(1);
+        createBacteriumSystem(CONFIG, vars, params, frameCells(packed, 0), packed.lineage);
+        const minutesPerStep = doublingTimeMinutes(params) / demo.averageLifetime;
+        let cells;
+        for (let f = 0; f < frameCount(packed); f++) ({ bacteriaDataUpdated: cells } = updateSimulation(frameCells(packed, f), minutesPerStep, params));
+        const values = cells.flatMap((c) => [...Object.values(c.cytoplasmConcentrations), ...Object.values(c.extracellularConcentrations)]);
+        expect(values.length).toBeGreaterThan(0);
+        expect(values.every(Number.isFinite)).toBe(true);
+    });
+});
+```
+
+## Contract tests of the diffusion solver
+
+The diffusion solver is an external npm package, `handy-diffusion`, pinned at version 1.1.5. It
+solves $\partial_t c = D\nabla^2 c - s(x)\,c + q(x)$ on a rectangular grid with closed walls, by the
+alternating-direction implicit (ADI) method. The engine uses it in a way a general-purpose test suite
+is unlikely to cover: it places a **strong** sink at each occupied node, $k/\Delta x^2$ for a cell
+with uptake $k$, which is over a hundred per second here, and it reads the field back **at those
+same nodes**.
+
+So the tests in `tests/contract/` treat the installed package as a black box and check it in the
+engine's own geometry and at strong rates, against properties with closed-form answers. They call
+the same three functions in the same order as the engine. If a future version of the package
+changes behaviour in this regime, these tests say so before any simulation does.
+
+``` {.javascript file=tests/contract/diffusion.test.js}
+<<contract-imports>>
+
+<<contract-constants>>
+
+<<contract-helpers>>
+
+describe('the solver in the engine regime', () => {
+    <<contract-uniform-lawn>>
+
+    <<contract-positivity>>
+
+    <<contract-mass-conservation>>
+
+    <<contract-secreted-mass>>
+
+    <<contract-decay-length>>
+
+    <<contract-step-halving>>
+
+    <<contract-at-source>>
+});
+```
+
+``` {.javascript #contract-imports}
+import { describe, it, expect } from 'vitest';
+import { ADI, setADIProperties, updateSinksAndSources } from 'handy-diffusion';
+```
+
+The grid is the engine's default ([Configuration](engine-overview.qmd#configuration)): 200 × 120
+nodes of $\Delta x = 0.5$ µm. The diffusion coefficient is 40 µm² s⁻¹ and the time step 0.2 s. A cell
+takes up signal with $k = 30.6$ µm² s⁻¹ and secretes $q = 2.2$ molecules s⁻¹, and has an area of
+3.4 µm². These numbers do not belong to any particular circuit. They are chosen to be demanding:
+the sink at an occupied node is $k/\Delta x^2 = 122.4$ s⁻¹, stronger than in either example circuit.
+
+``` {.javascript #contract-constants}
+const W = 200, H = 120, DX = 0.5, D = 40;
+const DT = 0.2;
+const UPTAKE = 30.6, SECRETION = 2.2;
+const CELL_AREA = 3.4;
+```
+
+`grid` makes an empty field, `idx` maps node $(i, j)$ to its index in the row-major array the
+solver uses, and `run` advances a field by a number of ADI steps with fixed sinks and sources. It
+sends the sinks and sources again before every step, as the engine does, because the library keeps
+them in module state.
+
+``` {.javascript #contract-helpers}
+const grid = () => new Float64Array(W * H);
+const idx = (i, j) => j * W + i;
+
+function run(conc, sinks, sources, steps, dt = DT) {
+    setADIProperties(W, H, D, DX, dt);
+    for (let s = 0; s < steps; s++) {
+        updateSinksAndSources(sinks, sources);
+        ADI(conc, 1);
+    }
+    return conc;
+}
+```
+
+### A lawn of producers settles at $q/k$
+
+If every node both secretes and takes up signal, the diffusion term vanishes by symmetry and every
+node obeys $\mathrm{d}c/\mathrm{d}t = q/\Delta x^2 - (k/\Delta x^2)\,c$, whose fixed point is
+$c = q/k$: the highest concentration a field of producers can reach. After 400 steps the field must be
+there to six decimals in a corner, in the middle and in the opposite corner alike.
+
+``` {.javascript #contract-uniform-lawn}
+it('relaxes a uniform lawn of producers to c = q/k', () => {
+    const conc = grid();
+    const sinks = grid().fill(UPTAKE / (DX * DX));
+    const sources = grid().fill(SECRETION / (DX * DX));
+    run(conc, sinks, sources, 400);
+
+    const expected = SECRETION / UPTAKE;
+    for (const v of [conc[idx(5, 5)], conc[idx(100, 60)], conc[idx(W - 1, H - 1)]]) {
+        expect(v).toBeCloseTo(expected, 6);
+    }
+});
+```
+
+### Strong localised sinks keep the field positive and finite
+
+A strong sink at a single node is where a numerical scheme overshoots: the sink removes, in one
+step, more than the node holds ($122.4 \times 0.2 = 24.5$ times its content), and a scheme that is not
+careful there produces negative concentrations, which a Hill function then turns into NaN. The test
+places an absorbing cell every four nodes in each direction, one cell per 16 nodes as in a dense
+monolayer, with every second one secreting. After 200 steps every value must be finite,
+non-negative, and below ten times the producer-lawn maximum.
+
+``` {.javascript #contract-positivity}
+it('keeps the field non-negative and finite with strong localised sinks', () => {
+    const conc = grid();
+    const sinks = grid();
+    const sources = grid();
+    for (let j = 2; j < H - 2; j += 4) {
+        for (let i = 2; i < W - 2; i += 4) {
+            sinks[idx(i, j)] = UPTAKE / (DX * DX);
+            if ((i + j) % 8 === 0) sources[idx(i, j)] = SECRETION / (DX * DX);
+        }
+    }
+    run(conc, sinks, sources, 200);
+
+    let min = Infinity, max = -Infinity;
+    for (const v of conc) {
+        expect(Number.isFinite(v)).toBe(true);
+        if (v < min) min = v;
+        if (v > max) max = v;
+    }
+    expect(min).toBeGreaterThanOrEqual(0);
+    expect(max).toBeLessThan(SECRETION / UPTAKE * 10);
+});
+```
+
+### Mass is conserved when there is mass to conserve
+
+A conservation test on a field that sums to zero, such as a cosine, passes whether or not the scheme
+leaks. Here the field starts at a non-zero constant with no sources and no sinks, so the total is a
+real quantity, and the closed walls must keep it to a relative $10^{-12}$ over 300 steps.
+
+``` {.javascript #contract-mass-conservation}
+it('conserves mass when there is mass to conserve', () => {
+    const conc = grid().fill(0.05);
+    const sinks = grid();
+    const sources = grid();
+    const before = conc.reduce((s, v) => s + v, 0);
+    run(conc, sinks, sources, 300);
+    const after = conc.reduce((s, v) => s + v, 0);
+    expect(Math.abs(after - before) / before).toBeLessThan(1e-12);
+});
+```
+
+### Secretion adds exactly what was secreted
+
+Fifty producers along a row and nothing taking signal up: after 100 steps of 0.2 s the grid must hold
+producers × rate × steps × Δt, to six decimals. With the previous test, this pins the source term:
+applied once per step, at full strength.
+
+``` {.javascript #contract-secreted-mass}
+it('adds exactly the secreted mass when nothing takes it up', () => {
+    const conc = grid();
+    const sinks = grid();
+    const sources = grid();
+    const rate = SECRETION / (DX * DX);
+    const producers = 50;
+    for (let n = 0; n < producers; n++) sources[idx(10 + n * 3, 60)] = rate;
+
+    const steps = 100;
+    run(conc, sinks, sources, steps);
+    const total = conc.reduce((s, v) => s + v, 0);
+    expect(total).toBeCloseTo(producers * rate * steps * DT, 6);
+});
+```
+
+### A flat boundary of producers has the predicted decay length
+
+This test connects the solver to what a circuit designer reasons with. In a monolayer, uptake by
+cells acts on average like a uniform sink of density $\kappa = k\varphi/A$: the uptake of one cell
+times the number of cells per area, for packing fraction $\varphi$ and cell area $A$. Beyond a flat
+boundary of producers the steady field then decays as $e^{-x/\lambda}$ with
+$\lambda = \sqrt{D/\kappa}$, the **signalling range**. With $\varphi = 0.71$ and the constants above,
+$\kappa = 6.39$ s⁻¹ and $\lambda = 2.50$ µm (the first assertion checks that arithmetic).
+
+The producers fill the left quarter of the grid, so the right side is a clean half-space. After 3000
+steps a straight line is fitted to $\log c$ against $x$ along the middle row, on a window clear of
+both the boundary and the far wall. The fitted length must be within 3 % of 2.50 µm.
+
+``` {.javascript #contract-decay-length}
+it('gives a flat producer boundary the predicted decay length', () => {
+    const PHI = 0.71;
+    const kappa = UPTAKE * PHI / CELL_AREA;
+    const lambda = Math.sqrt(D / kappa);
+    expect(lambda).toBeCloseTo(2.5, 2);
+    const conc = grid();
+    const sinks = grid().fill(kappa);
+    const sources = grid();
+    for (let j = 0; j < H; j++) {
+        for (let i = 0; i < 50; i++) sources[idx(i, j)] = SECRETION / (DX * DX);
+    }
+    run(conc, sinks, sources, 3000);
+
+    const j0 = Math.floor(H / 2);
+    const xs = [], ys = [];
+    for (let i = 60; i < 110; i++) {
+        xs.push(i * DX);
+        ys.push(Math.log(conc[idx(i, j0)]));
+    }
+    const n = xs.length;
+    const mx = xs.reduce((a, b) => a + b, 0) / n;
+    const my = ys.reduce((a, b) => a + b, 0) / n;
+    let num = 0, den = 0;
+    for (let i = 0; i < n; i++) { num += (xs[i] - mx) * (ys[i] - my); den += (xs[i] - mx) ** 2; }
+    const fitted = -1 / (num / den);
+    expect(fitted).toBeGreaterThan(0.97 * lambda);
+    expect(fitted).toBeLessThan(1.03 * lambda);
+});
+```
+
+### Halving the time step changes the answer by less than 2 %
+
+A circuit chooses its own diffusion step (`ADI_TIME_STEP`). If the field depended strongly on that
+choice at these rates, every result would be an artefact of the step size. A checkerboard of
+absorbing cells every six nodes, half of them secreting, is run for 40 s once with Δt = 0.2 s and
+once with 0.1 s; the two fields must agree to 2 % of their maximum.
+
+``` {.javascript #contract-step-halving}
+it('agrees with itself when the time step is halved', () => {
+    const make = () => {
+        const sinks = grid(), sources = grid();
+        for (let j = 4; j < H - 4; j += 6) {
+            for (let i = 4; i < W - 4; i += 6) {
+                sinks[idx(i, j)] = UPTAKE / (DX * DX);
+                if (((i / 6 | 0) + (j / 6 | 0)) % 2 === 0) sources[idx(i, j)] = SECRETION / (DX * DX);
+            }
+        }
+        return { sinks, sources };
+    };
+    const a = grid(), b = grid();
+    const fa = make(), fb = make();
+    run(a, fa.sinks, fa.sources, 200, DT);
+    run(b, fb.sinks, fb.sources, 400, DT / 2);
+
+    let maxDiff = 0, maxVal = 0;
+    for (let n = 0; n < a.length; n++) {
+        maxDiff = Math.max(maxDiff, Math.abs(a[n] - b[n]));
+        maxVal = Math.max(maxVal, Math.abs(b[n]));
+    }
+    expect(maxDiff / maxVal).toBeLessThan(0.02);
+});
+```
+
+### The value at a source node is usable
+
+Error norms of steady-state tests usually leave the source nodes out, because a point source is
+singular in the continuum. The engine reads the field exactly there: a secreting cell senses the
+signal at its own node. So a single source in a uniformly absorbing field must give, at the source
+node, a value that is finite, positive, larger than at its neighbours, and the maximum of the
+whole field.
+
+``` {.javascript #contract-at-source}
+it('returns a usable value AT a source node, which is where the engine reads', () => {
+    const conc = grid();
+    const sinks = grid().fill(UPTAKE / CELL_AREA);
+    const sources = grid();
+    const si = 100, sj = 60;
+    sources[idx(si, sj)] = SECRETION / (DX * DX);
+    run(conc, sinks, sources, 2000);
+
+    const atSource = conc[idx(si, sj)];
+    expect(Number.isFinite(atSource)).toBe(true);
+    expect(atSource).toBeGreaterThan(0);
+    expect(atSource).toBeGreaterThan(conc[idx(si + 1, sj)]);
+    expect(atSource).toBeGreaterThan(conc[idx(si, sj + 1)]);
+    let max = -Infinity;
+    for (const v of conc) if (v > max) max = v;
+    expect(atSource).toBe(max);
+});
+```
+
+## Regression baselines {#regression-baselines}
+
+The unit and contract tests check pieces against known answers. The regression baselines check the
+whole engine against itself: a fixed set of short runs on fixed trajectories, compared frame by
+frame with a recorded set. Two scripts do this: one runs the set and summarises it, the other
+compares two summaries.
+
+```{mermaid}
+flowchart LR
+  T["data/demo-trajectories.json"] --> R["tools/run-baselines.mjs<br/>(the batch runner, per circuit)"]
+  E["tests/baselines/circuits/*.js<br/>(frozen)"] --> R
+  R --> F[saved frames] --> S["summary.json<br/>SHA-256 + statistics per frame"]
+  S --> C[tools/compare-baselines.mjs]
+  B["tests/baselines/demo.json<br/>(recorded)"] --> C
+  C --> OK{{OK / FAILED}}
+```
+
+The circuits the baselines run are **frozen copies** of the example circuits, kept in
+`tests/baselines/circuits/`. They are not read from `circuits/`, because the examples will change as
+you develop them and a baseline is only meaningful against fixed inputs. The baselines test the
+engine, not a circuit.
+
+### Running the baseline set
+
+``` {.javascript file=tools/run-baselines.mjs}
+<<baselines-header>>
+
+<<baselines-arguments>>
+
+<<baselines-runs>>
+
+<<baselines-only>>
+
+<<baselines-execute>>
+
+<<baselines-statistics>>
+
+<<baselines-summary>>
+```
+
+```bash
+node tools/run-baselines.mjs [--data <trajectories.json>] [--out <dir>] [--only <name>[,<name>…]]
+```
+
+The script uses only Node's standard library: it runs the batch runner as a child process and
+hashes the frames it writes.
+
+``` {.javascript #baselines-header}
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+```
+
+The output goes to `baseline-output/` (ignored by git) and the trajectories are the demo file,
+unless `--out` and `--data` say otherwise.
+
+``` {.javascript #baselines-arguments}
+const arg = (name, fallback) => {
+    const i = process.argv.indexOf(`--${name}`);
+    return i >= 0 ? process.argv[i + 1] : fallback;
+};
+
+const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const out = path.resolve(arg('out', path.join(repo, 'baseline-output')));
+const data = path.resolve(arg('data', path.join(repo, 'data', 'demo-trajectories.json')));
+const circuits = path.join(repo, 'tests', 'baselines', 'circuits');
+
+if (!existsSync(data)) {
+    console.error(`Trajectory file not found: ${data}`);
+    process.exit(2);
+}
+```
+
+The set is every frozen circuit, each at seeds 1 and 2. To add a case, copy a circuit into
+`tests/baselines/circuits/` and record the baselines again (see
+[below](#recording-the-baselines-again)).
+
+``` {.javascript #baselines-runs}
+const RUNS = readdirSync(circuits).filter((f) => f.endsWith('.js')).sort()
+    .map((file) => ({ name: path.basename(file, '.js'), circuit: path.join(circuits, file), seeds: [1, 2] }));
+```
+
+`--only` restricts the set to named circuits. A name that matches nothing is an error listing the
+names available, rather than an empty run that would compare as "nothing differs".
+
+``` {.javascript #baselines-only}
+const only = arg('only', null);
+const selected = only ? RUNS.filter((r) => only.split(',').includes(r.name)) : RUNS;
+if (selected.length === 0) {
+    console.error(`--only matched nothing; available: ${RUNS.map((r) => r.name).join(', ')}`);
+    process.exit(2);
+}
+```
+
+Each circuit becomes an ordinary configuration for the [batch runner](batch.qmd): frames 1 to 39
+(the whole demo file), every fifth frame saved, both seeds in parallel. The configuration is written
+next to the output, so a run can be repeated by hand. The runner's progress goes to the terminal; its
+standard output is discarded.
+
+``` {.javascript #baselines-execute}
+mkdirSync(out, { recursive: true });
+for (const run of selected) {
+    const cfg = path.join(out, `${run.name}.json`);
+    writeFileSync(cfg, JSON.stringify({
+        circuit: run.circuit,
+        data,
+        outDir: path.join(out, run.name),
+        frames: { start: 1, end: 40 },
+        saveEvery: 5,
+        seeds: run.seeds,
+        maxParallel: run.seeds.length,
+    }, null, 2));
+    process.stderr.write(`running ${run.name} …\n`);
+    execFileSync('node', ['--max-old-space-size=8192', path.join(repo, 'scripts', 'batch.mjs'), cfg],
+        { cwd: repo, stdio: ['ignore', 'ignore', 'inherit'] });
+}
+```
+
+What is compared is a summary, not the frames themselves. Per frame, the summary records the
+SHA-256 of the exact file bytes, so that any change at all shows. So that a mismatch also says
+roughly *what* changed, it records statistics of every species across the cells: count, mean,
+minimum, quartiles, median and maximum. The quantile is the plain order statistic at
+$\lfloor q\,(n-1)\rfloor$, with no interpolation, so it is itself exactly reproducible.
+
+``` {.javascript #baselines-statistics}
+const quantile = (sorted, q) => sorted[Math.min(sorted.length - 1, Math.floor(q * (sorted.length - 1)))];
+const stats = (values) => {
+    if (!values.length) return null;
+    const s = [...values].sort((x, y) => x - y);
+    return {
+        n: s.length, mean: values.reduce((sum, v) => sum + v, 0) / s.length,
+        min: s[0], q25: quantile(s, 0.25), median: quantile(s, 0.5), q75: quantile(s, 0.75), max: s[s.length - 1],
+    };
+};
+```
+
+The summary walks the output: one folder per circuit, one per seed, the frames in `frames/`. From
+each run's `run.json` it keeps what is compared besides the frames: seed, overrides, file names,
+frame range, save interval, frame duration, and the counts of off-grid observations and of cells
+without a simulated parent. The engine commit is kept for information only. Every intracellular
+species gets its statistics under its own name, every extracellular one under `ext:<name>`, so the
+summary works for any circuit. It is written to `<out>/summary.json`, whose path is the script's
+only standard output.
+
+``` {.javascript #baselines-summary}
+const directories = (dir) => readdirSync(dir).filter((d) => statSync(path.join(dir, d)).isDirectory());
+const summary = {};
+for (const circuit of directories(out)) {
+    for (const run of directories(path.join(out, circuit))) {
+        const runDir = path.join(out, circuit, run);
+        if (!existsSync(path.join(runDir, 'frames'))) continue;
+        const info = JSON.parse(readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+        const frameData = {};
+        for (const f of readdirSync(path.join(runDir, 'frames')).sort()) {
+            const text = readFileSync(path.join(runDir, 'frames', f), 'utf8');
+            const cells = JSON.parse(text);
+            const species = {};
+            for (const s of Object.keys(cells[0]?.cytoplasmConcentrations ?? {})) {
+                species[s] = stats(cells.map((c) => c.cytoplasmConcentrations[s]));
+            }
+            for (const s of Object.keys(cells[0]?.extracellularConcentrations ?? {})) {
+                species[`ext:${s}`] = stats(cells.map((c) => c.extracellularConcentrations[s]));
+            }
+            frameData[f] = { sha256: createHash('sha256').update(text).digest('hex'), cells: cells.length, species };
+        }
+        summary[`${circuit}/${run}`] = {
+            engineCommit: info.engineCommit, seed: info.seed, overrides: info.overrides,
+            circuit: path.basename(info.circuit), data: path.basename(info.data),
+            frames: info.frames, saveEvery: info.saveEvery, minutesPerStep: info.minutesPerStep,
+            offGridObservations: info.offGridObservations,
+            cellsWithoutSimulatedParent: info.cellsWithoutSimulatedParent,
+            frameData,
+        };
+    }
+}
+const target = path.join(out, 'summary.json');
+writeFileSync(target, JSON.stringify(summary, null, 2));
+console.log(target);
+console.error(`${Object.keys(summary).length} runs, `
+    + `${Object.values(summary).reduce((s, r) => s + Object.keys(r.frameData).length, 0)} frames`);
+```
+
+### Comparing two summaries
+
+``` {.javascript file=tools/compare-baselines.mjs}
+<<compare-header>>
+
+<<compare-arguments>>
+
+<<compare-close>>
+
+<<compare-runs>>
+
+<<compare-extra-runs>>
+
+<<compare-report>>
+```
+
+```bash
+node tools/compare-baselines.mjs tests/baselines/demo.json <dir-or-summary.json> [--tolerance <rel>]
+```
+
+The default is **exact bytes**. `--tolerance <rel>` instead accepts output that is numerically equal
+within a relative tolerance without being byte-identical. That is what a different Node version or
+CPU may produce: `**` with a non-integer exponent, as in a Hill function, is not required to give
+bit-identical results across JavaScript engines. A relative tolerance of `1e-12` still catches any
+change that matters.
+
+``` {.javascript #compare-header}
+#!/usr/bin/env node
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import path from 'node:path';
+```
+
+The two positional arguments are the recorded summary and the new one, and the new one may be
+given as its output folder. Every argument that does not start with `--`, and is not the value
+after `--tolerance`, is positional. Anything other than two is a usage error, with exit status 2
+to tell it apart from a failed comparison.
+
+``` {.javascript #compare-arguments}
+const args = process.argv.slice(2).filter((a, i, all) => !a.startsWith('--') && all[i - 1] !== '--tolerance');
+const ti = process.argv.indexOf('--tolerance');
+const tol = ti >= 0 ? Number(process.argv[ti + 1]) : 0;
+
+if (args.length !== 2) {
+    console.error('usage: compare-baselines.mjs <recorded.json> <summary.json|dir> [--tolerance <rel>]');
+    process.exit(2);
+}
+const load = (p) => {
+    const f = existsSync(p) && statSync(p).isDirectory() ? path.join(p, 'summary.json') : p;
+    return JSON.parse(readFileSync(f, 'utf8'));
+};
+const recorded = load(args[0]);
+const actual = load(args[1]);
+```
+
+`close` decides whether two values are equal. Identical values always are. Without a tolerance
+nothing else is. With one, two numbers are equal when their difference, relative to the larger
+magnitude, is within it (the `Number.MIN_VALUE` floor keeps 0 against 0 from dividing by zero).
+
+``` {.javascript #compare-close}
+const problems = [];
+const close = (a, b) => {
+    if (a === b) return true;
+    if (!tol || typeof a !== 'number' || typeof b !== 'number') return false;
+    const scale = Math.max(Math.abs(a), Math.abs(b), Number.MIN_VALUE);
+    return Math.abs(a - b) / scale <= tol;
+};
+```
+
+For every recorded run the comparison checks, in order:
+
+- the run exists in the new summary;
+- the counts (off-grid observations, cells without a simulated parent), the seed and the save
+  interval are identical: no tolerance applies to integers;
+- the frame duration `minutesPerStep` is equal, within the tolerance if one is given;
+- every recorded frame exists, and its SHA-256 matches.
+
+When a hash differs, the exact mode does not stop at "bytes differ": it compares mean, median,
+minimum and maximum of every species and the number of cells, and reports the first six
+differences. If all of those are identical, it says that only the formatting changed. In tolerance
+mode a different hash is not a failure in itself; instead all six statistics of every species must
+be within the tolerance.
+
+``` {.javascript #compare-runs}
+for (const k of Object.keys(recorded)) {
+    if (!(k in actual)) { problems.push(`${k}: missing from the new summary`); continue; }
+    const r = recorded[k], a = actual[k];
+    for (const f of ['offGridObservations', 'cellsWithoutSimulatedParent', 'seed', 'saveEvery']) {
+        if (r[f] !== a[f]) problems.push(`${k}: ${f} ${r[f]} -> ${a[f]}`);
+    }
+    if (!close(r.minutesPerStep, a.minutesPerStep)) {
+        problems.push(`${k}: minutesPerStep ${r.minutesPerStep} -> ${a.minutesPerStep}`);
+    }
+    const rf = r.frameData, af = a.frameData;
+    for (const f of Object.keys(rf)) {
+        if (!(f in af)) { problems.push(`${k}/${f}: frame missing`); continue; }
+        if (rf[f].sha256 === af[f].sha256) continue;
+        if (!tol) {
+            const diffs = [];
+            for (const s of Object.keys(rf[f].species)) {
+                const x = rf[f].species[s], y = af[f].species[s];
+                if (!x || !y) { diffs.push(`${s}: species missing`); continue; }
+                for (const stat of ['mean', 'median', 'min', 'max']) {
+                    if (x[stat] !== y[stat]) {
+                        diffs.push(`${s}.${stat} ${x[stat]} -> ${y[stat]}`);
+                    }
+                }
+            }
+            if (rf[f].cells !== af[f].cells) diffs.push(`cells ${rf[f].cells} -> ${af[f].cells}`);
+            problems.push(`${k}/${f}: bytes differ` + (diffs.length ? `; ${diffs.slice(0, 6).join('; ')}` : ' (statistics identical — formatting only)'));
+        } else {
+            for (const s of Object.keys(rf[f].species)) {
+                const x = rf[f].species[s], y = af[f].species[s];
+                if (!x || !y) { problems.push(`${k}/${f}: species ${s} missing`); continue; }
+                for (const stat of ['mean', 'median', 'min', 'max', 'q25', 'q75']) {
+                    if (!close(x[stat], y[stat])) {
+                        problems.push(`${k}/${f}: ${s}.${stat} ${x[stat]} -> ${y[stat]} (> ${tol})`);
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+A run in the new summary that was never recorded is also a failure: a comparison that silently
+ignored extra runs could pass while testing something other than intended.
+
+``` {.javascript #compare-extra-runs}
+for (const k of Object.keys(actual)) {
+    if (!(k in recorded)) problems.push(`${k}: present in the new summary but not recorded`);
+}
+```
+
+On success the verdict is one line, with how many runs and frames matched and whether byte for byte
+or within the tolerance, and exit status 0. On failure it lists up to forty differences on standard
+error and exits with status 1, so the script can gate [CI](building.qmd#continuous-integration).
+
+``` {.javascript #compare-report}
+const frames = Object.values(recorded).reduce((s, r) => s + Object.keys(r.frameData).length, 0);
+if (problems.length === 0) {
+    console.log(`OK: ${Object.keys(recorded).length} runs, ${frames} frames `
+        + (tol ? `match within a relative ${tol}` : 'match byte for byte'));
+    process.exit(0);
+}
+console.error(`FAILED: ${problems.length} difference(s)`);
+for (const p of problems.slice(0, 40)) console.error('  ' + p);
+if (problems.length > 40) console.error(`  … and ${problems.length - 40} more`);
+process.exit(1);
+```
+
+### Recording the baselines again {#recording-the-baselines-again}
+
+A failed comparison means one of two things. Either a change to the engine had an effect it was not
+meant to have, and the change is wrong; or the change was *meant* to change the results (a bug fix,
+a better integrator), and the baselines must be recorded again. Only you can tell which, so the
+check never updates the recorded summary by itself. To record it again:
+
+```bash
+npm run baseline
+cp baseline-output/summary.json tests/baselines/demo.json
+```
+
+and commit the new `demo.json` together with the change that caused it, saying in the commit
+message why the results changed. A diff of the two summaries shows exactly which species moved, and
+by how much.

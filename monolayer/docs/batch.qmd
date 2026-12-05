@@ -1,0 +1,391 @@
+---
+title: "The batch runner"
+subtitle: "`scripts/batch.mjs`, `scripts/batch-worker.mjs`, `runs/*.json`"
+---
+
+The batch runner is how real work is done with the engine: headless, from a configuration file,
+several runs in parallel, each saving its frames to disk with a record of exactly what was run.
+It calls the engine in the same order as the [browser's simulation worker](browser-worker.qmd), so
+a run in the browser with the same circuit, seed and parameters gives the same numbers.
+
+```bash
+npm run batch -- runs/demo.json
+```
+
+## Configuration files
+
+A configuration names a circuit, a trajectory file and an output folder, all relative to the
+configuration file, and says which runs to make:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `circuit` | the [circuit file](circuits.qmd) | required |
+| `data` | the [trajectory file](engine-trajectories.qmd) | required |
+| `outDir` | output folder | `batch-output` |
+| `frames` | `{ start, end }`: simulate the frames `[start, end)` | from 1 to the end of the file |
+| `saveEvery` | save every n-th frame | 40 |
+| `saveFrom` | save no frame before this one | `frames.start` |
+| `params` | parameter overrides applied to every run | none |
+| `sweep` | `{ name: [values…] }`: one run per combination of values | none |
+| `seeds` | a list of seeds, or a number of random seeds | 1 random seed |
+| `grid` | overrides of the [diffusion grid](engine-overview.qmd#configuration): `WIDTH`, `HEIGHT`, `dx` | 200 × 120 nodes, 0.5 µm |
+| `yOffset` | subtracted from every cell's y coordinate when reading the trajectories | 170 |
+| `maxParallel` | runs at a time | half the hardware threads |
+
+The runs are every combination of the swept values, each with every seed. The example,
+`runs/demo.json`, runs the [secrete-and-sense circuit](circuits.qmd#secrete-and-sense) on the demo
+trajectories, from frame 1 to the last (39 steps), with three values of the threshold $K$ of the reporter:
+
+```json
+{
+  "circuit": "../circuits/secrete-and-sense.js",
+  "data": "../data/demo-trajectories.json",
+  "outDir": "../batch-output/demo",
+  "frames": { "start": 1, "end": 40 },
+  "saveEvery": 10,
+  "sweep": { "K": [100, 150, 200] },
+  "seeds": [1]
+}
+```
+
+Any parameter of the circuit can be set in `params` or swept in `sweep`, including the
+[engine settings](circuits.qmd#engine-settings) (time steps, doubling time). A name the circuit
+does not define is an error, so a typo cannot silently do nothing; the one exception is the
+optional engine setting `DIFFUSION_STEADY_TOLERANCE`.
+
+## Output
+
+For every run, a folder `<outDir>/<run name>/`, where the run name lists its swept values and its
+seed (`K=150_seed=1`), holding:
+
+- `frames/frame_<frame>.json`: the cells of a saved frame, with every intracellular concentration
+  and the extracellular concentrations at the cell
+  ([format](engine-signalling.qmd#what-a-saved-frame-contains));
+- `run.json`: what was run. The name, seed and overrides; the complete parameter set after the
+  overrides; the circuit and trajectory files, frames and saving settings; the mean cell lifetime,
+  doubling time and frame duration; the grid and y offset; the commit of the engine; start and
+  finish time and status; and two counts that should be small, of
+  [off-grid observations](engine-signalling.qmd#cells-outside-the-grid) and of
+  [cells without a simulated parent](engine-state.qmd#cells-without-a-simulated-parent).
+
+The frames are kept in their own folder so that a tool reading every `*.json` of a folder does not
+pick up `run.json`.
+
+## Overview
+
+The runner is two files: the main thread, which reads the configuration and the trajectories once
+and keeps a pool of threads busy, and the thread that does one run.
+
+``` {.javascript file=scripts/batch.mjs}
+<<batch-imports>>
+
+<<batch-config>>
+
+<<batch-runs>>
+
+<<batch-data>>
+
+<<batch-commit>>
+
+<<batch-circuit>>
+
+<<batch-frame-duration>>
+
+<<batch-pool>>
+```
+
+``` {.javascript file=scripts/batch-worker.mjs}
+<<worker-imports>>
+
+<<worker-setup>>
+
+<<worker-run-info>>
+
+<<worker-loop>>
+
+<<worker-finish>>
+```
+
+## The main thread
+
+### Reading the configuration
+
+Paths in the configuration are resolved relative to the configuration file, so a configuration
+can be run from any folder. The grid starts from the defaults in `src/config.js` and takes any
+field the configuration sets.
+
+A run is CPU-bound and gains little from the second hardware thread of a core, so by default half
+the hardware threads are used.
+
+``` {.javascript #batch-imports}
+import { Worker } from 'node:worker_threads';
+import { readFileSync, mkdirSync } from 'node:fs';
+import { execSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { CONFIG } from '../src/config.js';
+import { processFileData } from '../src/simulation/dataProcessor.js';
+import { doublingTimeMinutes } from '../src/simulation/stateManager.js';
+import { createSeededMath, evaluateEquations, randomSeed } from '../src/simulation/equations.js';
+import { packTrajectories, frameCount } from '../src/simulation/trajectories.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+```
+
+``` {.javascript #batch-config}
+const configPath = process.argv[2];
+if (!configPath) {
+    console.error('Usage: npm run batch -- path/to/config.json');
+    process.exit(1);
+}
+const config = JSON.parse(readFileSync(configPath, 'utf8'));
+const fromConfig = (p) => path.resolve(path.dirname(configPath), p);
+
+const circuitPath = fromConfig(config.circuit);
+const dataPath = fromConfig(config.data);
+const outDir = fromConfig(config.outDir ?? 'batch-output');
+const saveEvery = config.saveEvery ?? 40;
+const baseParams = config.params ?? {};
+const sweep = config.sweep ?? {};
+const seeds = Array.isArray(config.seeds)
+    ? config.seeds
+    : Array.from({ length: config.seeds ?? 1 }, randomSeed);
+const grid = { ...CONFIG.GRID, ...config.grid };
+const yOffset = config.yOffset ?? CONFIG.DATA.Y_OFFSET;
+const maxParallel = config.maxParallel ?? Math.max(1, Math.floor(os.availableParallelism() / 2));
+```
+
+### The list of runs
+
+The swept parameters are expanded into every combination, one parameter at a time, and every
+combination is run with every seed. A run's overrides are the base parameters with its combination
+on top; its name lists the combination and the seed, with characters that are unsafe in file names
+replaced by `-`.
+
+``` {.javascript #batch-runs}
+const combinations = Object.entries(sweep).reduce(
+    (acc, [name, values]) => acc.flatMap((combo) => values.map((value) => ({ ...combo, [name]: value }))),
+    [{}],
+);
+const runs = combinations.flatMap((combo) => seeds.map((seed) => ({
+    name: [...Object.entries(combo).map(([k, v]) => `${k}=${v}`), `seed=${seed}`].join('_').replace(/[^\w.=-]/g, '-'),
+    overrides: { ...baseParams, ...combo },
+    seed,
+})));
+```
+
+### The trajectories, read once
+
+The trajectory file is parsed once, by the main thread, and the frames to simulate are
+[packed](engine-trajectories.qmd#packing-into-typed-arrays) into typed arrays backed by
+`SharedArrayBuffer`s, so that every thread reads one and the same copy. A run starts at frame 1 by
+default, as the browser does, and ends at the last frame of the file (see
+[Frame numbering](engine-trajectories.qmd#frame-numbering)).
+
+The frames before `saveFrom` are simulated but not saved: the system needs them to forget its
+initial condition. `saveFrom` must therefore lie inside the simulated frames.
+
+``` {.javascript #batch-data}
+console.log(`Reading ${dataPath} …`);
+const processed = processFileData(readFileSync(dataPath, 'utf8'), path.basename(dataPath), { yOffset });
+const startFrame = config.frames?.start ?? 1;
+const endFrame = Math.min(config.frames?.end ?? processed.bacteriaTimeSeries.length, processed.bacteriaTimeSeries.length);
+
+const saveFrom = config.saveFrom ?? startFrame;
+if (!Number.isInteger(saveFrom) || saveFrom < startFrame || saveFrom >= endFrame) {
+    console.error(`"saveFrom" must be a frame number between ${startFrame} and ${endFrame - 1} `
+        + `(the simulated frames), got ${JSON.stringify(config.saveFrom)}.`);
+    process.exit(1);
+}
+
+const shared = (Type, length) => new Type(new SharedArrayBuffer(length * Type.BYTES_PER_ELEMENT));
+const trajectories = packTrajectories(processed, { start: startFrame, end: endFrame, allocate: shared });
+const framesToRun = frameCount(trajectories);
+```
+
+### Which engine ran
+
+Every `run.json` records the commit the engine was run from, marked
+`(with uncommitted changes)` if anything in this folder differs from that commit, or `unknown`
+outside a git checkout. With it, any saved frame can be traced back to the exact code that wrote it.
+
+``` {.javascript #batch-commit}
+const engineCommit = (() => {
+    try {
+        const commit = execSync('git rev-parse HEAD', { cwd: here }).toString().trim();
+        const dirty = execSync('git status --porcelain -- .', { cwd: path.join(here, '..') }).toString().trim() !== '';
+        return dirty ? `${commit} (with uncommitted changes)` : commit;
+    } catch {
+        return 'unknown';
+    }
+})();
+```
+
+The circuit is read as text and sent to every thread, which evaluates it itself: a circuit's
+functions cannot be sent between threads, and each run needs its own seeded `Math`.
+
+``` {.javascript #batch-circuit}
+const circuitText = readFileSync(circuitPath, 'utf8');
+mkdirSync(outDir, { recursive: true });
+```
+
+### The frame duration, for the log
+
+A frame lasts the circuit's doubling time divided by the mean cell lifetime in frames
+([why](engine-trajectories.qmd#the-mean-cell-lifetime)). Each run computes it again from its own
+parameters, so sweeping `DOUBLING_TIME_MINUTES` changes it per run; the value computed here, for
+the base parameters, is only printed. Evaluating the circuit here also means a broken circuit fails
+at once, before any thread starts.
+
+``` {.javascript #batch-frame-duration}
+const minutesPerStep = doublingTimeMinutes({ ...evaluateEquations(circuitText, createSeededMath(1).math).params, ...baseParams })
+    / processed.averageLifetime;
+
+console.log(`${runs.length} run(s) × ${framesToRun} frames (${(minutesPerStep * 60).toFixed(1)} s per frame), `
+    + `${Math.min(maxParallel, runs.length)} in parallel → ${outDir}`
+    + (saveFrom > startFrame ? `; saving from frame ${saveFrom}` : ''));
+```
+
+### The pool of threads
+
+Each run is one `worker_threads` thread running `batch-worker.mjs`, which receives the run, the
+circuit text, the shared trajectories and everything its `run.json` must record. A small pool keeps
+`maxParallel` threads busy until the queue is empty. A run that throws, or exits with an error, is
+counted as failed, and the program exits with status 1 if any run failed.
+
+``` {.javascript #batch-pool}
+const runOne = (run) => new Promise((resolve) => {
+    const worker = new Worker(path.join(here, 'batch-worker.mjs'), {
+        workerData: {
+            run,
+            circuitText,
+            trajectories,
+            startFrame,
+            averageLifetime: processed.averageLifetime,
+            grid,
+            yOffset,
+            saveEvery,
+            saveFrom,
+            runDir: path.join(outDir, run.name),
+            metadata: {
+                circuit: circuitPath,
+                data: dataPath,
+                frames: { start: startFrame, end: endFrame },
+                saveEvery,
+                saveFrom,
+                averageLifetime: processed.averageLifetime,
+                engineCommit,
+            },
+        },
+    });
+    worker.on('message', (msg) => {
+        if (msg.type === 'progress') console.log(`  ${run.name}: frame ${msg.frame} (${msg.done}/${framesToRun})`);
+        if (msg.type === 'done') console.log(`✓ ${run.name} (${msg.seconds.toFixed(0)} s)`);
+    });
+    worker.on('error', (err) => { console.error(`✗ ${run.name}: ${err.stack ?? err}`); resolve(false); });
+    worker.on('exit', (code) => resolve(code === 0));
+});
+
+const queue = [...runs];
+let failed = 0;
+await Promise.all(Array.from({ length: Math.min(maxParallel, runs.length) }, async () => {
+    while (queue.length) {
+        if (!(await runOne(queue.shift()))) failed++;
+    }
+}));
+console.log(failed ? `${failed} run(s) failed.` : 'All runs finished.');
+process.exit(failed ? 1 : 0);
+```
+
+## One run {#one-run}
+
+`batch-worker.mjs` is one run. Its order of operations is what makes a run reproducible from its
+seed, and the browser's worker follows the same order:
+
+1. evaluate the circuit with a `Math` seeded with the run's seed;
+2. apply the overrides to the parameters, refusing names the circuit does not define;
+3. compute the frame duration from this run's own doubling time;
+4. reseed the generator with the run's seed and create the model on the first frame: this is when
+   the circuit's initial values, random or not, are drawn for every cell of the first frame;
+5. advance one frame per step, saving as configured.
+
+Evaluating the circuit in step 1 may itself draw random numbers (a circuit can compute a parameter
+with `Math.random()`), which is why the generator is reseeded in step 4: the initial values do not
+depend on how many numbers step 1 happened to draw.
+
+``` {.javascript #worker-imports}
+import { workerData, parentPort } from 'node:worker_threads';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+import { createBacteriumSystem, updateSimulation } from '../src/simulation/simulationManager.js';
+import { createSeededMath, evaluateEquations, OPTIONAL_ENGINE_SETTINGS } from '../src/simulation/equations.js';
+import { CONFIG } from '../src/config.js';
+import { doublingTimeMinutes } from '../src/simulation/stateManager.js';
+import { offGridCount } from '../src/simulation/signalling.js';
+import { orphanCount } from '../src/simulation/intracellular/cytoplasmState.js';
+import { frameCells, frameCount as countFrames } from '../src/simulation/trajectories.js';
+```
+
+``` {.javascript #worker-setup}
+const { run, circuitText, trajectories, startFrame, averageLifetime, grid, yOffset, saveEvery, saveFrom, runDir, metadata } = workerData;
+const frameCount = countFrames(trajectories);
+const frame = (f) => frameCells(trajectories, f);
+
+const seeded = createSeededMath(run.seed);
+const { vars, params } = evaluateEquations(circuitText, seeded.math);
+const unknown = Object.keys(run.overrides).filter((name) => !(name in params) && !OPTIONAL_ENGINE_SETTINGS.includes(name));
+if (unknown.length) throw new Error(`Unknown parameter(s) in the run configuration: ${unknown.join(', ')}`);
+Object.assign(params, run.overrides);
+
+const doublingTime = doublingTimeMinutes(params);
+const minutesPerStep = doublingTime / averageLifetime;
+```
+
+`run.json` is written as soon as the run starts, with `status: "running"`, and rewritten when it
+finishes, so an interrupted run is recognisable as such.
+
+``` {.javascript #worker-run-info}
+const framesDir = path.join(runDir, 'frames');
+mkdirSync(framesDir, { recursive: true });
+const startedAt = new Date();
+const writeRunInfo = (extra) => writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
+    name: run.name, seed: run.seed, overrides: run.overrides, params, ...metadata,
+    doublingTimeMinutes: doublingTime, minutesPerStep, grid, dataYOffset: yOffset,
+    startedAt: startedAt.toISOString(), ...extra,
+}, null, 2));
+writeRunInfo({ status: 'running' });
+```
+
+The model is created with the configuration's grid in place of the default one. The frame number of
+packed frame $f$ is `startFrame + f`. A frame is saved when it is at or after `saveFrom` and the
+number of steps done is a multiple of `saveEvery`, and the last frame is always saved. With
+`frames.start` 1 the frame number equals the number of steps done: the demo, with `saveEvery` 10,
+saves frames 10, 20 and 30, and frame 39 as the last.
+
+``` {.javascript #worker-loop}
+seeded.reseed(run.seed);
+createBacteriumSystem({ ...CONFIG, GRID: grid }, vars, params, frame(0), trajectories.lineage);
+
+const pad = (n) => String(n).padStart(6, '0');
+for (let f = 0; f < frameCount; f++) {
+    const { bacteriaDataUpdated } = updateSimulation(frame(f), minutesPerStep, params);
+    const done = f + 1;
+    const frameNumber = startFrame + f;
+    if (frameNumber >= saveFrom && (done % saveEvery === 0 || done === frameCount)) {
+        writeFileSync(path.join(framesDir, `frame_${pad(frameNumber)}.json`), JSON.stringify(bacteriaDataUpdated));
+        parentPort.postMessage({ type: 'progress', frame: frameNumber, done });
+    }
+}
+```
+
+``` {.javascript #worker-finish}
+const seconds = (Date.now() - startedAt.getTime()) / 1000;
+writeRunInfo({
+    status: 'finished', finishedAt: new Date().toISOString(), durationSeconds: seconds,
+    offGridObservations: offGridCount(), cellsWithoutSimulatedParent: orphanCount(),
+});
+parentPort.postMessage({ type: 'done', seconds });
+```

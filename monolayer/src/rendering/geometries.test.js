@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import * as THREE from 'three';
 import { setBacterialColor, updateCapsuleColor } from './geometries.js';
 
-// The previous implementation: build a CSS rgb() string and let three.js parse it
 function previousColor(concentrations, rules) {
     let r = 0, g = 0, b = 0, a = 0;
     Object.keys(concentrations).forEach((s) => {
@@ -26,14 +25,14 @@ describe('capsule colours', () => {
             S: { r: 0, g: 0, b: 255, a: 1, intensity: 0.002 },
             R: { r: 0, g: 255, b: 0, a: 1, intensity: 0.0004 },
             G: { r: 255, g: 0, b: 0, a: 1, intensity: 0.01 },
-            sender: { r: 255, g: 0, b: 255, a: 1, intensity: 0.5 },
+            producer: { r: 255, g: 0, b: 255, a: 1, intensity: 0.5 },
         };
         Object.entries(rules).forEach(([s, c]) => setBacterialColor(s, c));
         let seed = 1;
         const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
         for (let i = 0; i < 500; i++) {
             // includes values that saturate a channel above 255
-            const conc = { S: rand() * 300, R: rand() * 900, G: rand() * 600, sender: rand() < 0.5 ? 0 : 1 };
+            const conc = { S: rand() * 300, R: rand() * 900, G: rand() * 600, producer: rand() < 0.5 ? 0 : 1 };
             const capsule = makeCapsule();
             updateCapsuleColor(capsule, THREE, conc);
             const expected = previousColor(conc, rules);

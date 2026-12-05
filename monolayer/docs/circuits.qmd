@@ -1,0 +1,322 @@
+---
+title: "Writing a circuit"
+subtitle: "`circuits/secrete-and-sense.js`, `circuits/two-signals.js`"
+---
+
+A circuit is the only part of a simulation that is yours. It is a short JavaScript file that says
+which molecules exist inside a cell and outside it, how fast each one changes, and how the
+extracellular ones move. The engine reads it as data: adding a circuit never means touching the
+engine, and nothing in the engine knows the name of any species or parameter you choose (with the
+four exceptions in [Engine settings](#engine-settings), which are written in capitals to stand out).
+
+This chapter is the contract between your file and the engine, followed by the two example
+circuits that ship with the simulator. They are deliberately small: one shows a single signal
+between two kinds of cell, the other two signals with very different ranges.
+
+## The shape of a circuit file
+
+A circuit file is a script that assigns two objects, `window.vars` and `window.params`:
+
+```javascript
+window.vars = {
+    int: { /* species inside a cell */ },
+    ext: { /* species outside, on the diffusion grid */ },
+};
+window.params = { /* numbers */ };
+```
+
+It is not a module and it imports nothing. The engine evaluates it as the body of a function with
+two arguments, `window` (a fresh, empty object) and `Math` (a copy of the real `Math` whose
+`random` is seeded); see [Model state](engine-state.qmd#evaluating-a-circuit-file). Anything else
+the file defines at its top level, such as a helper function, stays private to the file.
+
+### Species inside a cell
+
+Every entry of `vars.int` is one intracellular species, with two functions:
+
+| Field | Called | Returns |
+|---|---|---|
+| `val()` | once per cell, when a cell first appears without a mother to inherit from | the initial value |
+| `eq(v, p)` | four times per cell per reaction step (one call per Runge–Kutta stage) | the rate of change, $\mathrm{d}x/\mathrm{d}t$ |
+
+`eq` receives the current state `v` and the parameters `p`. `v.int.X.val` is the value of species
+`X` in *this* cell, and `v.ext.Y.val` is the concentration of extracellular species `Y` at this
+cell's grid node. The engine clips any value that would become negative to zero, at every stage
+of the step ([The RK4 step](engine-intracellular.qmd#the-rk4-step)).
+
+A species whose `eq` returns 0 never changes. That is how a circuit gives cells a fixed
+**identity**, such as being a producer: draw it once in `val` and keep it.
+
+### Species outside the cells
+
+Every entry of `vars.ext` is one extracellular species. It lives on the diffusion grid, and it has
+up to five fields, all functions:
+
+| Field | Required | Meaning | Unit |
+|---|---|---|---|
+| `val()` | yes | value reported for a cell before its first step | concentration |
+| `eq(v, p)` | yes | the **secretion** rate of this cell, with `v` as above | molecules / time |
+| `diffusion(p)` | yes | the diffusion coefficient $D$ | µm² / time |
+| `uptake(p)` | yes | the uptake constant $k$ of one cell | µm² / time |
+| `decay(p)` | no | first-order decay everywhere on the grid, default 0 | 1 / time |
+
+Each extracellular species is solved on its own grid with its own $D$, $k$ and decay. "Time" is the
+circuit's time unit, `TIME_SCALE_SECONDS` seconds (see below), and lengths are in micrometres, the
+unit of the trajectory files. The grid concentration $c$ is in molecules per µm².
+
+### The one rule that keeps mass balanced
+
+Uptake is split between the engine and the circuit, and the two halves must agree.
+
+The **engine** removes signal from the grid: a cell at a node with concentration $c$ takes up
+$k\,c$ molecules per unit time, where $k$ is `uptake(p)`
+([Coupling a cell to the grid](engine-intracellular.qmd#coupling-a-cell-to-the-grid)).
+
+The **circuit** decides where those molecules go. The engine does not add them to any
+intracellular species, because it cannot know which one, or in which unit. If the molecules
+enter the cell, the circuit's `eq` for the receiving species must contain the same flux. For an
+intracellular concentration per µm² of cell, that is
+
+$$\frac{\mathrm{d}S_\text{in}}{\mathrm{d}t} = \frac{k\,c}{A_\text{cell}} - \dots,$$
+
+which is `p.uptake * v.ext.S.val / p.cellArea` in both examples below. Use the *same* parameter in
+`uptake` and in this gain term, and molecules are conserved. A species that cells destroy on
+contact simply has no gain term.
+
+### Parameters
+
+`window.params` holds numbers and nothing else; the engine refuses a circuit with any other value
+([validation](engine-state.qmd#checking-a-circuit)). Every parameter gets a slider in the
+browser, and every parameter can be overridden or swept by the batch runner. An equation should
+therefore read parameters from its argument `p`, never from `window.params`, so that a slider
+moved during a run takes effect at the next step. The one place to read `window.params` is `val`,
+which runs while the model is created, before `p` exists.
+
+### Engine settings {#engine-settings}
+
+Four parameters are read by the engine itself. All four are required.
+
+| Setting | Meaning | Examples |
+|---|---|---|
+| `TIME_SCALE_SECONDS` | length of the circuit's time unit, in seconds | 1 |
+| `ODE_TIME_STEP` | the longest allowed reaction step, in time units | 1 |
+| `ADI_TIME_STEP` | the longest allowed diffusion step, in time units | 0.2 |
+| `DOUBLING_TIME_MINUTES` | the cells' doubling time, which sets the duration of a frame | 45 |
+
+The two step sizes are upper bounds: each frame is divided into the fewest whole steps no longer
+than these ([One frame](engine-signalling.qmd#one-frame)). A fifth, optional setting,
+`DIFFUSION_STEADY_TOLERANCE` (default $10^{-6}$; 0 switches the shortcut off), controls when a
+converged field stops being re-solved
+([Skipping the diffusion once it has converged](engine-signalling.qmd#skipping-the-diffusion-once-it-has-converged)).
+
+### Growth and dilution
+
+Growing cells dilute what is inside them. Whether and how dilution enters the equations is up to
+the circuit, but the growth rate must be consistent with the trajectories, in which cells divide
+once per `DOUBLING_TIME_MINUTES`. Both examples therefore derive it from that setting instead of
+keeping a second, independent parameter:
+
+$$\mu = \frac{\ln 2}{\text{doubling time}}, \qquad \text{in units of the circuit's time.}$$
+
+Move the doubling-time slider and the frame duration and the dilution change together.
+
+## Secrete and sense {#secrete-and-sense}
+
+The smallest circuit in which cells talk. A fraction of the cells are **producers**: they
+secrete a signal $S$. Every cell, producer or not, takes $S$ up and expresses a reporter $G$ in
+response, through a Hill function. Because uptake is local, a cell's reporter level tells you how
+many producers surround it, and the decay length of the field sets how far "surround" reaches:
+roughly $\sqrt{D/(k\rho)}$ for a cell density $\rho$.
+
+$$
+\begin{aligned}
+\frac{\mathrm{d}S_\text{in}}{\mathrm{d}t} &= \frac{k\,S_\text{ext}}{A_\text{cell}} - (k_\text{deg} + \mu)\,S_\text{in}, \\
+\frac{\mathrm{d}G}{\mathrm{d}t} &= \beta + v_\text{max}\,\frac{S_\text{in}^{\,n}}{K^n + S_\text{in}^{\,n}} - \mu\,G, \\
+\text{secretion of } S_\text{ext} &= q \ \text{ for producers, } 0 \text{ otherwise.}
+\end{aligned}
+$$
+
+``` {.javascript file=circuits/secrete-and-sense.js}
+<<sas-header>>
+
+<<sas-vars>>
+
+<<sas-params>>
+```
+
+The file starts with the two helpers it shares with every equation: the growth rate from the
+doubling time, and the Hill function.
+
+``` {.javascript #sas-header}
+// Secrete and sense: producers secrete a signal S; every cell takes S up and expresses G in response.
+const growthRate = (p) => Math.LN2 * p.TIME_SCALE_SECONDS / (60 * p.DOUBLING_TIME_MINUTES);
+const hill = (x, K, n) => x ** n / (K ** n + x ** n);
+```
+
+`producer` is the cell's identity: drawn once, with probability `producerFraction`, and never
+changed. Daughters inherit it, so producers form clones as the colony grows. The extracellular
+`S` is secreted at rate `secretion` by producers only, and every cell takes it up with the same
+constant that appears in the gain term of the intracellular `S`.
+
+``` {.javascript #sas-vars}
+window.vars = {
+    int: {
+        producer: {
+            val: () => (Math.random() < window.params.producerFraction ? 1 : 0),
+            eq: () => 0,
+        },
+        S: {
+            val: () => 0,
+            eq: (v, p) => p.uptake * v.ext.S.val / p.cellArea - (p.k_deg + growthRate(p)) * v.int.S.val,
+        },
+        G: {
+            val: () => 0,
+            eq: (v, p) => p.basal + p.v_max * hill(v.int.S.val, p.K, p.n) - growthRate(p) * v.int.G.val,
+        },
+    },
+    ext: {
+        S: {
+            val: () => 0,
+            eq: (v, p) => p.secretion * v.int.producer.val,
+            diffusion: (p) => p.D_S,
+            uptake: (p) => p.uptake,
+        },
+    },
+};
+```
+
+With these values a producer surrounded by producers sees about three times the signal of an
+isolated receiver, and $K$ sits between the two, so the reporter separates them. The values are
+illustrative, not measured.
+
+``` {.javascript #sas-params}
+window.params = {
+    TIME_SCALE_SECONDS: 1,
+    ODE_TIME_STEP: 1,
+    ADI_TIME_STEP: 0.2,
+    DOUBLING_TIME_MINUTES: 45,
+    D_S: 40,
+    uptake: 20,
+    cellArea: 3,
+    secretion: 2,
+    producerFraction: 0.5,
+    k_deg: 0.002,
+    basal: 0.01,
+    v_max: 0.5,
+    K: 150,
+    n: 2,
+};
+```
+
+## Two signals {#two-signals}
+
+A circuit with two extracellular species that differ in range, to show that each one is solved
+with its own coefficients. Every cell secretes an **activator** $A$, more of it the more reporter
+$G$ it has, and an **inhibitor** $I$ in proportion to $G$. The activator diffuses slowly and is
+taken up nearby; the inhibitor diffuses eight times faster and also decays in the medium.
+$G$ is activated by $A$ and repressed by $I$:
+
+$$
+\frac{\mathrm{d}G}{\mathrm{d}t} = v_\text{max}\,\frac{A^2}{K_A^2 + A^2}\cdot\frac{1}{1 + (I/K_I)^2} - \mu\,G,
+\qquad
+\text{secretion: } a_0 + a_G\,G \ \text{ of } A, \quad i_G\,G \ \text{ of } I.
+$$
+
+$A$ and $I$ inside the cell follow the same uptake-and-loss equation as $S_\text{in}$ above. The
+initial reporter level is drawn at random, so that the colony starts heterogeneous and the
+interplay of the two ranges decides how much of that heterogeneity survives.
+
+``` {.javascript file=circuits/two-signals.js}
+<<two-header>>
+
+<<two-vars>>
+
+<<two-params>>
+```
+
+``` {.javascript #two-header}
+// Two signals: every cell secretes a slow activator A and a fast, decaying inhibitor I.
+const growthRate = (p) => Math.LN2 * p.TIME_SCALE_SECONDS / (60 * p.DOUBLING_TIME_MINUTES);
+const taken = (v, p, name) => p.uptake * v.ext[name].val / p.cellArea - (p.k_deg + growthRate(p)) * v.int[name].val;
+```
+
+The intracellular `A` and `I` share one equation, written once as `taken`. The two extracellular
+species have the same uptake but different `diffusion`, and only `I` has a `decay`.
+
+``` {.javascript #two-vars}
+window.vars = {
+    int: {
+        A: { val: () => 0, eq: (v, p) => taken(v, p, 'A') },
+        I: { val: () => 0, eq: (v, p) => taken(v, p, 'I') },
+        G: {
+            val: () => Math.random() * window.params.G_spread,
+            eq: (v, p) => p.v_max * v.int.A.val ** 2 / (p.K_A ** 2 + v.int.A.val ** 2)
+                / (1 + (v.int.I.val / p.K_I) ** 2) - growthRate(p) * v.int.G.val,
+        },
+    },
+    ext: {
+        A: {
+            val: () => 0,
+            eq: (v, p) => p.a_0 + p.a_G * v.int.G.val,
+            diffusion: (p) => p.D_A,
+            uptake: (p) => p.uptake,
+        },
+        I: {
+            val: () => 0,
+            eq: (v, p) => p.i_G * v.int.G.val,
+            diffusion: (p) => p.D_I,
+            uptake: (p) => p.uptake,
+            decay: (p) => p.decay_I,
+        },
+    },
+};
+```
+
+``` {.javascript #two-params}
+window.params = {
+    TIME_SCALE_SECONDS: 1,
+    ODE_TIME_STEP: 1,
+    ADI_TIME_STEP: 0.2,
+    DOUBLING_TIME_MINUTES: 45,
+    D_A: 10,
+    D_I: 80,
+    decay_I: 0.5,
+    uptake: 20,
+    cellArea: 3,
+    k_deg: 0.002,
+    a_0: 0.2,
+    a_G: 0.01,
+    i_G: 0.02,
+    v_max: 0.5,
+    K_A: 30,
+    K_I: 40,
+    G_spread: 200,
+};
+```
+
+## Writing your own
+
+Start from the example closest to what you want, keep the four engine settings, and check:
+
+1. Every extracellular species has `diffusion` and `uptake`. If molecules enter the cell, the
+   receiving intracellular species has the matching gain term (see
+   [the rule above](#the-one-rule-that-keeps-mass-balanced)).
+2. Every equation reads parameters from `p`, and only `val` reads `window.params`.
+3. Anything random is drawn with `Math.random()` inside `val`, so that a seed reproduces it.
+4. The step sizes resolve your fastest reaction: `ODE_TIME_STEP` should be well below the
+   shortest time scale of your equations.
+
+A mistake in the shape of the file is caught when it is loaded, with a message that names every
+problem at once, for example:
+
+```text
+Invalid circuit:
+  vars.ext.S.diffusion must be a function
+  params.DOUBLING_TIME_MINUTES must be a positive number (got undefined)
+```
+
+A circuit written for the earlier version of the engine, in which every extracellular species
+shared the parameters `DiffusionRate` and `Kin` and the doubling time was derived from a parameter
+called `alpha`, needs three additions: `diffusion: (p) => p.DiffusionRate` and
+`uptake: (p) => p.Kin` on each extracellular species, and `DOUBLING_TIME_MINUTES` (equal to
+$\ln 2/\alpha \cdot$ `TIME_SCALE_SECONDS` $/60$) in its parameters.

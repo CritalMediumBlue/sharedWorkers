@@ -1,0 +1,407 @@
+---
+title: "The signalling step"
+subtitle: "`src/simulation/signalling.js`"
+---
+
+This chapter is the whole of one frame: what happens to every extracellular field and to every
+cell while the colony stands still between two snapshots of the trajectories.
+
+The shape of the computation is a **Strang split**. Within a frame the cells do not move, so each
+reaction step is: react for half a step and write each cell's secretion and uptake onto the grids;
+diffuse every extracellular species for a whole step; read the fields back at each cell and react
+for the second half. Everything else in this file exists to make that loop correct and affordable:
+mapping a cell to a grid node, counting the cells that fall outside the grid, and skipping a
+diffusion solve once a field has stopped changing.
+
+```{mermaid}
+flowchart LR
+  F[frame of cells] --> P[cell → grid node map]
+  P --> G[clear the grids<br/>bulk decay, cell uptake]
+  G --> R1[½ reaction step<br/>write secretion & uptake]
+  R1 --> D[diffuse each<br/>extracellular species]
+  D --> R2[½ reaction step<br/>read the fields back]
+  R2 -->|next reaction step| G
+  R2 --> O[record of every cell]
+```
+
+Two things this file does **not** do. It never moves a cell: positions, growth, division and
+rearrangement all come from the trajectory file. And it never draws a random number.
+
+The reactions themselves, the Runge–Kutta step and the coupling of a cell to its node, are in
+[Reactions inside a cell](engine-intracellular.qmd); the state they act on is described in
+[Model state](engine-state.qmd).
+
+``` {.javascript file=src/simulation/signalling.js}
+<<signalling-imports>>
+
+<<signalling-model-lifecycle>>
+
+<<signalling-species-rate>>
+
+<<signalling-prepare-grid>>
+
+<<signalling-result-array>>
+
+<<signalling-offgrid>>
+
+<<signalling-coordinates>>
+
+<<signalling-position-map>>
+
+<<signalling-steady-state>>
+
+<<signalling-diffuse>>
+
+<<signalling-time-steps>>
+
+<<signalling-main>>
+```
+
+## What the step needs
+
+The diffusion solver is the npm package
+[`handy-diffusion`](https://www.npmjs.com/package/handy-diffusion) (version 1.1.5, MIT). The engine
+uses exactly three of its functions, `setADIProperties`, `updateSinksAndSources` and `ADI`, and
+nothing else; that narrow surface is what the [contract tests](tests.qmd#contract-tests-of-the-diffusion-solver)
+pin down. Everything else comes from the model state.
+
+``` {.javascript #signalling-imports}
+import { ADI, setADIProperties, updateSinksAndSources } from 'handy-diffusion';
+import {
+    setModel as setModelState,
+    setParameter as setParameterState,
+    resetModel as resetModelState,
+    intSpeciesNames,
+    extSpeciesNames,
+    concentrationsState,
+    interiorManager,
+    exteriorManager,
+    transport,
+    lineage,
+    parameters,
+} from './intracellular/cytoplasmState.js';
+import { reactionHalfStepWithCoupling, reactionHalfStep } from './intracellular/cytoplasmUpdater.js';
+```
+
+## Invalidating a converged field
+
+Loading a model, resetting it or changing a parameter all invalidate a field that was previously
+declared converged (see [below](#skipping-the-diffusion-once-it-has-converged)), even when the
+sources and sinks are unchanged: a different diffusion coefficient, for instance, gives a different
+steady state for the same sources. These three wrappers are the only way the rest of the program
+changes the model, so it cannot forget. Setting or resetting a model also restarts the count of
+off-grid cells.
+
+``` {.javascript #signalling-model-lifecycle}
+export const setModel = (...args) => { resetDiffusionSteadyState(); resetOffGridCount(); return setModelState(...args); };
+export const setParameter = (...args) => { resetDiffusionSteadyState(); return setParameterState(...args); };
+export const resetModel = (...args) => { resetDiffusionSteadyState(); resetOffGridCount(); return resetModelState(...args); };
+```
+
+## The transport rates of a species
+
+Each extracellular species carries its own `diffusion`, `uptake` and `decay` functions
+([Writing a circuit](circuits.qmd#species-outside-the-cells)). They are evaluated with the
+*current* parameters at every use, so a slider moved during a run takes effect at the next step.
+A rate that is negative or not a number would make the solver produce garbage silently, so it is an
+error naming the species.
+
+``` {.javascript #signalling-species-rate}
+function speciesRate(name, kind) {
+    const value = transport[name][kind](parameters);
+    if (!(Number.isFinite(value) && value >= 0)) {
+        throw new Error(`The ${kind} of extracellular species ${name} must be a non-negative number (got ${value}).`);
+    }
+    return value;
+}
+```
+
+## Preparing the grids for a reaction step
+
+Sources and sinks are rebuilt from scratch at every reaction step, because the cells' secretion
+rates change as their state does. The fields themselves are *not* cleared: they carry over from
+step to step and from frame to frame.
+
+The solver takes a sink as a first-order loss rate per node. Two kinds of loss add up there:
+
+- **bulk decay**, the same rate $\delta$ at every node, written here into every node;
+- **uptake by a cell**, written by each cell at its own node in the
+  [first half step](engine-intracellular.qmd#coupling-a-cell-to-the-grid). A cell with uptake
+  constant $k$ removes $k\,c$ molecules per unit time from a node of area $\Delta x^2$, so its sink
+  is $k/\Delta x^2$, computed here once per species and handed to the cells.
+
+``` {.javascript #signalling-prepare-grid}
+function prepareGrid(dx) {
+    const cellSinks = {};
+    for (const name of extSpeciesNames) {
+        const { sources, sinks } = concentrationsState[name];
+        sources.fill(0);
+        sinks.fill(speciesRate(name, 'decay'));
+        cellSinks[name] = speciesRate(name, 'uptake') / (dx * dx);
+    }
+    return cellSinks;
+}
+```
+
+## What a saved frame contains
+
+This is the record the [batch runner](batch.qmd) writes to disk and the browser draws. Per cell:
+its identity and its mother, the position and shape replayed from the trajectory file, every
+intracellular concentration, and every extracellular concentration *at that cell's node*. Cells
+that lay outside the grid carry `offGrid: true`, so that an analysis can exclude them; cells on the
+grid carry no such field at all. `parentId` is `null` for a cell with no recorded mother.
+
+``` {.javascript #signalling-result-array}
+const calculateResultArray = (currentBacteria) => currentBacteria.map(({ id, x, y, angle, longAxis }) => {
+    const cytoplasmConcentrations = {};
+    const extracellularConcentrations = {};
+    for (const name of intSpeciesNames) cytoplasmConcentrations[name] = interiorManager[name].get(id);
+    for (const name of extSpeciesNames) extracellularConcentrations[name] = exteriorManager[name].get(id);
+    return {
+        id,
+        parentId: lineage[id] ?? null,
+        x,
+        y,
+        angle,
+        longAxis,
+        ...(offGridCells.has(id) && { offGrid: true }),
+        cytoplasmConcentrations,
+        extracellularConcentrations,
+    };
+});
+```
+
+## Cells outside the grid
+
+A few cells in a frame can lie outside the grid, typically a cell that has just left the chamber
+through an open edge but is still in the frame. Rather than drop them silently, they are kept on
+the nearest edge node, counted, reported once with a warning, and flagged in the output. The total
+since the model was set, `offGridCount()`, is written into `run.json`, so that a run with a
+suspicious number of them is visible afterwards.
+
+``` {.javascript #signalling-offgrid}
+const offGridCells = new Set();
+let offGridTotal = 0;
+let warnedOffGrid = false;
+
+export const offGridCount = () => offGridTotal;
+
+function resetOffGridCount() {
+    offGridTotal = 0;
+    warnedOffGrid = false;
+}
+```
+
+## From a cell centroid to a grid node {#from-a-cell-centroid-to-a-grid-node}
+
+Each cell is coupled to the single node nearest its centre. The coordinates are translated so
+that node (0, 0) is the bottom-left corner of the grid, rounded, and clamped to the grid; a cell is
+off the grid exactly when clamping changed its node. The node is returned as the index
+`y · WIDTH + x` of the row-major arrays the solver uses.
+
+Two conventions are buried in this arithmetic. The x axis is **mirrored** (`-x`), so the grid is the
+mirror image of the trajectory file; that matters only when a grid is compared with a picture of
+the trajectories. And there is a one-node offset in x: with the default grid, node 0 covers
+$49.25 < x \le 49.75$ µm and node 199 covers $-50.25 < x \le -49.75$ µm, so the grid spans
+$(-50.25, 49.75]$ rather than $[-50, 50]$. In the default chamber, whose walls are at ±50 µm, a
+cell's centre stays at least its radius from a wall, so no cell reaches the uncovered quarter
+micrometre; a chamber that fills its grid exactly would need the offset removed. The y offset of the
+trajectory file is applied earlier, when the file is [parsed](engine-trajectories.qmd#parsing-the-file).
+
+A cell is a point, whatever its length. Cells about 1 µm wide and several µm long sit on a grid of
+0.5 µm, so a cell depresses the concentration at its own node more than an extended cell would; a
+cell's reading is therefore lower than the average of the field around it.
+
+``` {.javascript #signalling-coordinates}
+function gridNode(x, y, HEIGHT, WIDTH, dx) {
+    const nodeX = Math.round(-x / dx + WIDTH / 2 - 1);
+    const nodeY = Math.round(y / dx + HEIGHT / 2);
+    const clampedX = Math.min(Math.max(nodeX, 0), WIDTH - 1);
+    const clampedY = Math.min(Math.max(nodeY, 0), HEIGHT - 1);
+    return { idx: clampedY * WIDTH + clampedX, offGrid: clampedX !== nodeX || clampedY !== nodeY };
+}
+```
+
+## The cells of this frame
+
+One pass over the frame builds the map from cell to node that both reaction half steps share. It
+is rebuilt every frame and reused within it, because positions are constant inside a frame. The
+same pass collects the off-grid cells and warns once per model.
+
+``` {.javascript #signalling-position-map}
+const positionMap = new Map();
+
+function createPositionMap(currentBacteria, HEIGHT, WIDTH, dx) {
+    positionMap.clear();
+    offGridCells.clear();
+    for (const { x, y, id } of currentBacteria) {
+        const { idx, offGrid } = gridNode(x, y, HEIGHT, WIDTH, dx);
+        positionMap.set(id, idx);
+        if (offGrid) offGridCells.add(id);
+    }
+    if (offGridCells.size) {
+        offGridTotal += offGridCells.size;
+        if (!warnedOffGrid) {
+            warnedOffGrid = true;
+            console.warn(`${offGridCells.size} cell(s) lie outside the ${WIDTH} × ${HEIGHT} grid; `
+                + 'they are coupled to the nearest edge node and flagged as offGrid in the output.');
+        }
+    }
+}
+```
+
+## Skipping the diffusion once it has converged
+
+This is the one approximation in the step. A field relaxes on the time scale of uptake by the
+cells, typically a fraction of a second, much faster than one reaction step. While its sources and
+sinks do not change (the cells do not move within a frame, and a constant secretion rate is common)
+every further solve reproduces the same field.
+
+So once a field changes by less than `DIFFUSION_STEADY_TOLERANCE`, relative to its maximum, during
+one reaction step, it is marked as converged together with the sources and sinks that produced it.
+Its solve is then skipped until its sources or sinks change by more than the same relative
+tolerance: a new frame, or a secretion rate that follows the state of the cells. Each species is
+tracked on its own, so a fast species can rest while a slow one is still being solved. The default
+tolerance is $10^{-6}$; a circuit can set its own, and 0 switches the shortcut off.
+
+`relativeChange(a, b)` is the largest absolute difference between two arrays relative to the largest
+$|b|$, or absolute if $b$ is all zero. `steadyState` holds, per species, the sources and sinks of the
+converged field, the field before the last solve, and the converged flag; `steadyStateOf` creates
+that record on first use, or anew when the grid size changes.
+
+``` {.javascript #signalling-steady-state}
+const DEFAULT_STEADY_TOLERANCE = 1e-6;
+const steadyState = {};
+
+function relativeChange(a, b) {
+    let maxDiff = 0, maxValue = 0;
+    for (let i = 0, n = a.length; i < n; i++) {
+        const d = Math.abs(a[i] - b[i]);
+        if (d > maxDiff) maxDiff = d;
+        const v = Math.abs(b[i]);
+        if (v > maxValue) maxValue = v;
+    }
+    return maxValue > 0 ? maxDiff / maxValue : maxDiff;
+}
+
+function steadyStateOf(name, n) {
+    let s = steadyState[name];
+    if (!s || s.previous.length !== n) {
+        s = steadyState[name] = {
+            sources: new Float64Array(n), sinks: new Float64Array(n),
+            previous: new Float64Array(n), converged: false,
+        };
+    }
+    return s;
+}
+
+export function resetDiffusionSteadyState() {
+    for (const name of Object.keys(steadyState)) delete steadyState[name];
+}
+```
+
+## One diffusion step
+
+`solve` hands a species' sources and sinks to the solver, with that species' own diffusion
+coefficient, and advances its field by the given number of ADI steps. Inside `handy-diffusion` this
+is a Peaceman–Rachford alternating-direction implicit scheme, with the sinks treated
+semi-implicitly (time-centred within each half step) and the sources explicitly, and with no-flux
+boundaries on all four walls. Note the argument order: sinks first.
+
+The solver keeps its coefficients in module state, so `setADIProperties` is called before every
+solve. That costs a few hundred operations against the solve's hundreds of thousands, and it is
+what lets every species diffuse at its own rate.
+
+If the field is converged and neither its sources nor its sinks moved beyond the tolerance, the
+function returns without touching it. Otherwise it remembers the field, solves, and checks whether
+the solve changed it by more than the tolerance.
+
+``` {.javascript #signalling-diffuse}
+function diffuseSpecies(name, grid, iterations, tolerance) {
+    const { conc, sources, sinks } = concentrationsState[name];
+    const solve = () => {
+        setADIProperties(grid.WIDTH, grid.HEIGHT, speciesRate(name, 'diffusion'), grid.dx, grid.deltaT);
+        updateSinksAndSources(sinks, sources);
+        ADI(conc, iterations);
+    };
+    if (!(tolerance > 0)) {
+        solve();
+        return;
+    }
+    const s = steadyStateOf(name, conc.length);
+    if (s.converged
+        && relativeChange(sources, s.sources) <= tolerance
+        && relativeChange(sinks, s.sinks) <= tolerance) {
+        return;
+    }
+    s.previous.set(conc);
+    solve();
+    s.converged = relativeChange(conc, s.previous) <= tolerance;
+    if (s.converged) {
+        s.sources.set(sources);
+        s.sinks.set(sinks);
+    }
+}
+```
+
+## Time steps come from the circuit
+
+`ODE_TIME_STEP` and `ADI_TIME_STEP` belong to the circuit, because only the circuit knows how fast
+its reactions are, so they live in the [circuit file](circuits.qmd#engine-settings) in its own time
+unit. They are checked here, where they are used, so that a parameter set to 0 from a slider stops
+the run with a message instead of dividing by zero.
+
+The two step sizes are **upper bounds, not divisors**. `stepsOf` gives the smallest whole number
+of steps no longer than the bound that exactly covers a duration. (The `- 1e-9` keeps a duration
+that is an exact multiple of the step from gaining an extra step through floating-point error.)
+
+``` {.javascript #signalling-time-steps}
+function timeStepParameter(name) {
+    const value = parameters[name];
+    if (!(Number.isFinite(value) && value > 0)) {
+        throw new Error(`The circuit must define params.${name} as a positive number (got ${value}).`);
+    }
+    return value;
+}
+
+const stepsOf = (duration, maxStep) => Math.max(1, Math.ceil(duration / maxStep - 1e-9));
+```
+
+## One frame {#one-frame}
+
+The step itself. `frameDuration` is the length of one frame in the circuit's time unit. It is
+split into `odeSteps` reaction steps of length `h`, and each reaction step into `adiSteps`
+diffusion steps of length `deltaT`, each shortened so that both cover the frame exactly. Rounding the
+counts instead would diffuse for the wrong length of time, or not at all when the reaction step is
+shorter than half a diffusion step; a [unit test](tests.qmd#a-frame-is-covered-exactly-by-whole-time-steps) checks both
+cases by counting molecules.
+
+Then, for each reaction step: prepare the grids; react for half a step while writing each cell's
+secretion and uptake onto them; diffuse every extracellular species (unless converged); and react
+for the second half step after reading the fields back. Every source and sink written to a grid is
+checked for NaN or infinity where it is written, and every grid value a cell reads back is checked
+where it is read, so no separate scan of the grids is needed.
+
+``` {.javascript #signalling-main}
+export const updateSignallingCircuit = (currentBacteria, HEIGHT, WIDTH, dx, frameDuration) => {
+    const odeSteps = stepsOf(frameDuration, timeStepParameter('ODE_TIME_STEP'));
+    const h = frameDuration / odeSteps;
+    const adiSteps = stepsOf(h, timeStepParameter('ADI_TIME_STEP'));
+    const grid = { WIDTH, HEIGHT, dx, deltaT: h / adiSteps };
+    const tolerance = parameters.DIFFUSION_STEADY_TOLERANCE ?? DEFAULT_STEADY_TOLERANCE;
+
+    createPositionMap(currentBacteria, HEIGHT, WIDTH, dx);
+
+    for (let i = 0; i < odeSteps; i++) {
+        const cellSinks = prepareGrid(dx);
+        reactionHalfStepWithCoupling(positionMap, h / 2, concentrationsState, cellSinks, dx);
+        for (const name of extSpeciesNames) diffuseSpecies(name, grid, adiSteps, tolerance);
+        reactionHalfStep(positionMap, h / 2, concentrationsState);
+    }
+
+    return {
+        bacteriaDataUpdated: calculateResultArray(currentBacteria),
+        concentrations: concentrationsState,
+    };
+};
+```
