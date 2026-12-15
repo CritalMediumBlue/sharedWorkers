@@ -17,6 +17,8 @@ Three small modules hold everything that [the signalling step](engine-signalling
 ## Loading a circuit
 
 ``` {.javascript file=src/simulation/equations.js}
+<<eq-imports>>
+
 <<eq-mulberry32>>
 
 <<eq-random-seed>>
@@ -86,12 +88,18 @@ the door instead of failing in the middle of a run with `undefined is not a func
 collects every problem before it reports, so that one message lists them all.
 
 The [engine settings](circuits.qmd#engine-settings) are named here once. The four required ones
-must be positive numbers; `DIFFUSION_STEADY_TOLERANCE` is optional, which the batch runner needs to
-know when it accepts an override for a parameter the circuit does not define.
+must be positive numbers; `DIFFUSION_STEADY_TOLERANCE`, `COUPLING` and `CELL_WIDTH` are
+optional, which the batch runner needs to know when it accepts an override for a parameter the
+circuit does not define. The names of the couplings come from
+[Where a cell meets the grid](engine-coupling.qmd#the-settings).
+
+``` {.javascript #eq-imports}
+import { COUPLINGS } from './coupling.js';
+```
 
 ``` {.javascript #eq-settings}
 export const ENGINE_SETTINGS = ['TIME_SCALE_SECONDS', 'ODE_TIME_STEP', 'ADI_TIME_STEP', 'DOUBLING_TIME_MINUTES'];
-export const OPTIONAL_ENGINE_SETTINGS = ['DIFFUSION_STEADY_TOLERANCE'];
+export const OPTIONAL_ENGINE_SETTINGS = ['DIFFUSION_STEADY_TOLERANCE', 'COUPLING', 'CELL_WIDTH'];
 
 const isFunction = (f) => typeof f === 'function';
 ```
@@ -129,13 +137,19 @@ export function validateSpecies(vars) {
 
 The full check adds the parameters: every one must be a finite number, because the browser gives
 each a slider and the batch runner can sweep it, and the four engine settings must be positive.
+The one exception is `COUPLING`, which names a footprint and must be one of those names; the
+browser gives it a list to choose from.
 
 ``` {.javascript #eq-validate-circuit}
 export function validateCircuit(vars, params) {
     validateSpecies(vars);
     const problems = [];
     for (const [name, value] of Object.entries(params)) {
-        if (!Number.isFinite(value)) problems.push(`params.${name} must be a finite number (got ${JSON.stringify(value)})`);
+        if (name === 'COUPLING') {
+            if (!COUPLINGS.includes(value)) problems.push(`params.COUPLING must be one of ${COUPLINGS.map((c) => `"${c}"`).join(', ')} (got ${JSON.stringify(value)})`);
+        } else if (!Number.isFinite(value)) {
+            problems.push(`params.${name} must be a finite number (got ${JSON.stringify(value)})`);
+        }
     }
     for (const name of ENGINE_SETTINGS) {
         if (!(params[name] > 0)) problems.push(`params.${name} must be a positive number (got ${params[name]})`);

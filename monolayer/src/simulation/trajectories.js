@@ -15,6 +15,7 @@ export function packTrajectories(processed, { start = 0, end, allocate = plainAr
     const ys = allocate(Float64Array, cellCount);
     const angles = allocate(Float64Array, cellCount);
     const longAxes = allocate(Float64Array, cellCount);
+    const lengths = allocate(Float64Array, cellCount);
     for (let f = 0; f < frames; f++) {
         series[start + f].forEach((cell, i) => {
             if (!Number.isInteger(cell.id)) throw new Error(`Cell ids must be integers (got ${cell.id})`);
@@ -24,6 +25,7 @@ export function packTrajectories(processed, { start = 0, end, allocate = plainAr
             ys[k] = cell.y;
             angles[k] = cell.angle;
             longAxes[k] = cell.longAxis;
+            lengths[k] = cell.length;
         });
     }
 
@@ -34,7 +36,7 @@ export function packTrajectories(processed, { start = 0, end, allocate = plainAr
     for (const [id, parent] of lineageEntries) lineage[Number(id)] = parent;
 
     return {
-        offsets, ids, xs, ys, angles, longAxes, lineage,
+        offsets, ids, xs, ys, angles, longAxes, lengths, lineage,
         firstFrame: start,
         averageLifetime: processed.averageLifetime,
         fileTitle: processed.fileTitle,
@@ -44,10 +46,10 @@ export function packTrajectories(processed, { start = 0, end, allocate = plainAr
 export const frameCount = (trajectories) => trajectories.offsets.length - 1;
 
 export function frameCells(trajectories, f) {
-    const { offsets, ids, xs, ys, angles, longAxes } = trajectories;
+    const { offsets, ids, xs, ys, angles, longAxes, lengths } = trajectories;
     const cells = [];
     for (let k = offsets[f]; k < offsets[f + 1]; k++) {
-        cells.push({ id: ids[k], x: xs[k], y: ys[k], angle: angles[k], longAxis: longAxes[k] });
+        cells.push({ id: ids[k], x: xs[k], y: ys[k], angle: angles[k], longAxis: longAxes[k], length: lengths[k] });
     }
     return cells;
 }

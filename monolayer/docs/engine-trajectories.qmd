@@ -48,19 +48,22 @@ import { CONFIG } from '../config.js';
 const FALLBACK_LIFETIME_FRAMES = 45;
 ```
 
-Every frame becomes an array of plain cell objects `{ id, x, y, angle, longAxis }`. Four
-conversions happen here, and because they decide which grid node a cell couples to, they are part
-of the model:
+Every frame becomes an array of plain cell objects `{ id, x, y, angle, longAxis, length }`. The
+conversions made here decide which grid nodes a cell couples to, so they are part of the model:
 
 - `y` is shifted by the offset and rounded to 0.1 µm;
 - `x` is rounded to 0.1 µm;
 - `angle` (`an`, in units of π) is rounded to 1/50;
-- `longAxis` (`le`) is rounded to a whole micrometre.
+- `longAxis` is `le`, the distance between the centres of the two end caps, rounded to a whole
+  micrometre;
+- `length` is `le` unrounded.
 
-Only the rounded position enters the chemistry. With a grid spacing of 0.5 µm, the 0.1 µm
-rounding moves a cell to a neighbouring node only when its centre lies within 0.05 µm of the
-boundary between two nodes. Angle and length are carried into the saved frames, for display and
-analysis; the chemistry does not use them.
+Position, angle and `length` enter the chemistry through the cell's
+[footprint](engine-coupling.qmd); with the node coupling only the position does. The roundings
+are small on the scale of a node: the 0.1 µm rounding of the position moves a footprint by at most
+0.05 µm, a tenth of the default grid spacing, and the rounding of the angle turns the ends of a
+4 µm cell by at most 0.06 µm. A whole micrometre would not be small, which is why the footprint
+uses `length`; `longAxis` is what the saved frames carry, for display and analysis.
 
 Each cell object is sealed, so that a typo elsewhere cannot silently add a field. JSON objects keep
 integer keys in ascending order, so the frames arrive in order, followed by `lineage`, which is
@@ -84,6 +87,7 @@ export function processFileData(fileContent, fallbackTitle = 'Unknown Title', { 
             x: Math.round(cell.x * 10) / 10,
             angle: Math.round(cell.an * 50) / 50,
             longAxis: Math.round(cell.le),
+            length: cell.le,
         })));
     }
     if (!bacteriaLineage) throw new Error('The trajectory file has no "lineage" entry.');
@@ -179,8 +183,8 @@ trajectory file for all of them, and simulate a range of its frames with the bat
 all simulations of a tab share one JavaScript heap of a few gigabytes, so a few such copies would
 freeze the tab, and the batch runner would pay the same price once per thread.
 
-So the frames are packed into flat typed arrays, about 36 bytes per cell: the ids, the four
-coordinates, and an `offsets` array in which frame $f$ occupies entries `offsets[f]` …
+So the frames are packed into flat typed arrays, about 44 bytes per cell: the ids, the five
+numbers that place and size a cell, and an `offsets` array in which frame $f$ occupies entries `offsets[f]` …
 `offsets[f+1] − 1`. The browser's controller page parses a file once and sends the packed arrays to
 every simulation; the batch runner allocates them on a `SharedArrayBuffer`, so that all its threads
 read one copy. `allocate` is the hook for that; by default it creates ordinary typed arrays.
@@ -210,6 +214,7 @@ export function packTrajectories(processed, { start = 0, end, allocate = plainAr
     const ys = allocate(Float64Array, cellCount);
     const angles = allocate(Float64Array, cellCount);
     const longAxes = allocate(Float64Array, cellCount);
+    const lengths = allocate(Float64Array, cellCount);
     for (let f = 0; f < frames; f++) {
         series[start + f].forEach((cell, i) => {
             if (!Number.isInteger(cell.id)) throw new Error(`Cell ids must be integers (got ${cell.id})`);
@@ -219,6 +224,7 @@ export function packTrajectories(processed, { start = 0, end, allocate = plainAr
             ys[k] = cell.y;
             angles[k] = cell.angle;
             longAxes[k] = cell.longAxis;
+            lengths[k] = cell.length;
         });
     }
 
@@ -229,7 +235,7 @@ export function packTrajectories(processed, { start = 0, end, allocate = plainAr
     for (const [id, parent] of lineageEntries) lineage[Number(id)] = parent;
 
     return {
-        offsets, ids, xs, ys, angles, longAxes, lineage,
+        offsets, ids, xs, ys, angles, longAxes, lengths, lineage,
         firstFrame: start,
         averageLifetime: processed.averageLifetime,
         fileTitle: processed.fileTitle,
@@ -249,10 +255,10 @@ export const frameCount = (trajectories) => trajectories.offsets.length - 1;
 
 ``` {.javascript #traj-frame-cells}
 export function frameCells(trajectories, f) {
-    const { offsets, ids, xs, ys, angles, longAxes } = trajectories;
+    const { offsets, ids, xs, ys, angles, longAxes, lengths } = trajectories;
     const cells = [];
     for (let k = offsets[f]; k < offsets[f + 1]; k++) {
-        cells.push({ id: ids[k], x: xs[k], y: ys[k], angle: angles[k], longAxis: longAxes[k] });
+        cells.push({ id: ids[k], x: xs[k], y: ys[k], angle: angles[k], longAxis: longAxes[k], length: lengths[k] });
     }
     return cells;
 }
@@ -269,5 +275,7 @@ index $i$ is the file's frame $i + 1$. Runs start at series index 1 (the batch r
 
 `data/demo-trajectories.json` (2.4 MB) is a 40-frame excerpt of a colony in the 100 × 60 µm chamber:
 977 cells in its first frame, 1179 in its last. It exists so that the examples, the tests and the
-regression baselines run without a large file. For real runs, generate a full trajectory file with
+regression baselines run without a large file. Its cells are 1 µm wide (it comes from an earlier, Box2D
+simulation), wider than the default `CELL_WIDTH` of 0.8 µm; the examples and the baselines run it with
+the default all the same, because they exercise the engine rather than measure anything. For real runs, generate a full trajectory file with
 Rapier-for-bacteria and point the batch runner or the browser at it.

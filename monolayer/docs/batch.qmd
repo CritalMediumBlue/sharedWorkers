@@ -50,8 +50,10 @@ trajectories, from frame 1 to the last (39 steps), with three values of the thre
 
 Any parameter of the circuit can be set in `params` or swept in `sweep`, including the
 [engine settings](circuits.qmd#engine-settings) (time steps, doubling time). A name the circuit
-does not define is an error, so a typo cannot silently do nothing; the one exception is the
-optional engine setting `DIFFUSION_STEADY_TOLERANCE`.
+does not define is an error, so a typo cannot silently do nothing; the exceptions are the
+optional engine settings `DIFFUSION_STEADY_TOLERANCE`, `COUPLING` and `CELL_WIDTH`. So
+`"params": { "COUPLING": "node" }` reruns a circuit with the coupling of earlier versions, and
+`"sweep": { "COUPLING": ["line", "node"] }` runs both.
 
 ## Output
 
@@ -63,7 +65,9 @@ seed (`K=150_seed=1`), holding:
   ([format](engine-signalling.qmd#what-a-saved-frame-contains));
 - `run.json`: what was run. The name, seed and overrides; the complete parameter set after the
   overrides; the circuit and trajectory files, frames and saving settings; the mean cell lifetime,
-  doubling time and frame duration; the grid and y offset; the commit of the engine; start and
+  doubling time and frame duration; the grid and y offset; the
+  [coupling](engine-coupling.qmd) and cell width in effect, `coupling: { mode, cellWidth }`,
+  whether set or default; the commit of the engine; start and
   finish time and status; and two counts that should be small, of
   [off-grid observations](engine-signalling.qmd#cells-outside-the-grid) and of
   [cells without a simulated parent](engine-state.qmd#cells-without-a-simulated-parent).
@@ -325,6 +329,7 @@ import { createSeededMath, evaluateEquations, OPTIONAL_ENGINE_SETTINGS } from '.
 import { CONFIG } from '../src/config.js';
 import { doublingTimeMinutes } from '../src/simulation/stateManager.js';
 import { offGridCount } from '../src/simulation/signalling.js';
+import { couplingSettings } from '../src/simulation/coupling.js';
 import { orphanCount } from '../src/simulation/intracellular/cytoplasmState.js';
 import { frameCells, frameCount as countFrames } from '../src/simulation/trajectories.js';
 ```
@@ -345,7 +350,9 @@ const minutesPerStep = doublingTime / averageLifetime;
 ```
 
 `run.json` is written as soon as the run starts, with `status: "running"`, and rewritten when it
-finishes, so an interrupted run is recognisable as such.
+finishes, so an interrupted run is recognisable as such. It records the coupling in effect even
+when it is the default, because the default can change between versions of the engine; reading it
+here also stops a run with a misspelt `COUPLING` before its first frame.
 
 ``` {.javascript #worker-run-info}
 const framesDir = path.join(runDir, 'frames');
@@ -354,7 +361,7 @@ const startedAt = new Date();
 const writeRunInfo = (extra) => writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
     name: run.name, seed: run.seed, overrides: run.overrides, params, ...metadata,
     doublingTimeMinutes: doublingTime, minutesPerStep, grid, dataYOffset: yOffset,
-    startedAt: startedAt.toISOString(), ...extra,
+    coupling: couplingSettings(params), startedAt: startedAt.toISOString(), ...extra,
 }, null, 2));
 writeRunInfo({ status: 'running' });
 ```

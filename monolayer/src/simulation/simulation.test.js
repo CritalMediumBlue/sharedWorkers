@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { setModel, parameters, intEquations, interiorManager, concentrationsState, orphanCount } from './intracellular/cytoplasmState.js';
 import { reactionHalfStep } from './intracellular/cytoplasmUpdater.js';
 import * as signalling from './signalling.js';
+import { couplingSettings, footprint, readField, writeField } from './coupling.js';
 import { createSeededMath, evaluateEquations, validateCircuit } from './equations.js';
 import { processFileData } from './dataProcessor.js';
 import { packTrajectories, frameCells, frameCount } from './trajectories.js';
@@ -26,7 +27,7 @@ const load = ({ params, vars }, cells = [{ id: 1 }]) =>
     setModel(params, vars, config, cells, Object.fromEntries(cells.map((c) => [c.id, 0])));
 
 const grid = { GRID: { WIDTH: 20, HEIGHT: 12, dx: 0.5 } };
-const cell = (id, x = 0, y = 0) => ({ id, x, y, angle: 0, longAxis: 2 });
+const cell = (id, x = 0, y = 0) => ({ id, x, y, angle: 0, longAxis: 2, length: 2 });
 const total = (field) => field.reduce((a, b) => a + b, 0) * 0.5 * 0.5;
 const steps = { ODE_TIME_STEP: 1, ADI_TIME_STEP: 0.2 };
 
@@ -65,8 +66,8 @@ describe('RK4 reaction step', () => {
     it('integrates exponential decay to RK4 accuracy', () => {
         const rate = 3, h = 0.1;
         load(makeModel(rate, 'decay'));
-        const positionMap = new Map([[1, 0]]);
-        for (let step = 0; step < 10; step++) reactionHalfStep(positionMap, h, concentrationsState);
+        const footprints = new Map([[1, { nodes: Int32Array.of(0), weights: Float64Array.of(1) }]]);
+        for (let step = 0; step < 10; step++) reactionHalfStep(footprints, h, concentrationsState);
         const z = -rate * h;
         const rk4 = (1 + z + z ** 2 / 2 + z ** 3 / 6 + z ** 4 / 24) ** 10;
         expect(interiorManager.G.get(1)).toBeCloseTo(rk4, 12);
@@ -193,6 +194,11 @@ describe('circuit validation', () => {
         expect(() => validateCircuit(vars, { ...settings, label: 'x' })).toThrow(/params\.label/);
     });
 
+    it('accepts COUPLING by name, and only a known one', () => {
+        expect(() => validateCircuit(vars, { ...settings, COUPLING: 'node' })).not.toThrow();
+        expect(() => validateCircuit(vars, { ...settings, COUPLING: 'caps' })).toThrow(/COUPLING must be one of "line", "node"/);
+    });
+
     it('is applied when a circuit file is evaluated', () => {
         expect(() => evaluateEquations('window.vars = { int: {}, ext: {} }; window.params = {};', Math))
             .toThrow(/DOUBLING_TIME_MINUTES/);
@@ -211,7 +217,7 @@ describe('reading a trajectory file', () => {
 
     it('applies the y offset and the rounding conventions', () => {
         const { bacteriaTimeSeries } = processFileData(file, 't.json');
-        expect(bacteriaTimeSeries[0][0]).toEqual({ id: 1, x: 0, y: 0.3, angle: 0.52, longAxis: 4 });
+        expect(bacteriaTimeSeries[0][0]).toEqual({ id: 1, x: 0, y: 0.3, angle: 0.52, longAxis: 4, length: 3.6 });
         expect(processFileData(file, 't.json', { yOffset: 0 }).bacteriaTimeSeries[0][0].y).toBe(170.3);
     });
 
@@ -223,8 +229,8 @@ describe('reading a trajectory file', () => {
 describe('packed trajectories', () => {
     const processed = {
         bacteriaTimeSeries: [
-            [{ id: 1, x: 0.1, y: -2.3, angle: 0.5, longAxis: 3 }],
-            [{ id: 1, x: 0.2, y: -2.2, angle: 0.52, longAxis: 4 }, { id: 2, x: 5.5, y: 1.1, angle: -0.3, longAxis: 2 }],
+            [{ id: 1, x: 0.1, y: -2.3, angle: 0.5, longAxis: 3, length: 3.21 }],
+            [{ id: 1, x: 0.2, y: -2.2, angle: 0.52, longAxis: 4, length: 3.54 }, { id: 2, x: 5.5, y: 1.1, angle: -0.3, longAxis: 2, length: 1.87 }],
             [],
         ],
         bacteriaLineage: { 1: 0, 2: 1 },
@@ -292,7 +298,7 @@ describe('cells without a simulated parent', () => {
 });
 
 describe('cells outside the grid', () => {
-    it('are coupled to the nearest edge node, counted and flagged', () => {
+    it('are coupled at the edge of the grid, counted and flagged', () => {
         const cells = [cell(1), cell(2, -40, 0)];
         const vars = { int: { G: { val: () => 1, eq: () => 0 } }, ext: { S: quiet } };
         signalling.setModel(steps, vars, grid, cells, { 1: 0, 2: 0 });
@@ -300,6 +306,76 @@ describe('cells outside the grid', () => {
         expect(bacteriaDataUpdated.find((c) => c.id === 1).offGrid).toBeUndefined();
         expect(bacteriaDataUpdated.find((c) => c.id === 2).offGrid).toBe(true);
         expect(signalling.offGridCount()).toBe(1);
+    });
+});
+
+describe('cell footprints', () => {
+    const [W, H, dx] = [20, 12, 0.5];
+    const node = { mode: 'node', cellWidth: 0.8 };
+    const line = { mode: 'line', cellWidth: 0.8 };
+    const toGrid = ({ x, y }) => [-x / dx + W / 2 - 1, y / dx + H / 2];
+    const spreadAlong = ({ nodes, weights }, [ux, uy]) => {
+        let sum = 0, gx = 0, gy = 0, variance = 0;
+        nodes.forEach((n, k) => { sum += weights[k]; gx += weights[k] * (n % W); gy += weights[k] * Math.floor(n / W); });
+        gx /= sum;
+        gy /= sum;
+        nodes.forEach((n, k) => { variance += weights[k] * (((n % W) - gx) * ux + (Math.floor(n / W) - gy) * uy) ** 2; });
+        return { sum, gx, gy, variance: variance / sum };
+    };
+    const rod = (angle) => ({ id: 1, x: 0.37, y: -0.81, angle, longAxis: 3, length: 2.6 });
+
+    it('of the node coupling is the nearest node, with weight 1', () => {
+        const [gx, gy] = toGrid(rod(0.3));
+        const { nodes, weights } = footprint(rod(0.3), node, H, W, dx);
+        expect([...nodes]).toEqual([Math.round(gy) * W + Math.round(gx)]);
+        expect([...weights]).toEqual([1]);
+    });
+
+    it('of the line coupling has unit weight, centred on the cell and spread along its axis', () => {
+        const span = (2.6 + (Math.PI / 4) * 0.8) / dx;
+        const points = Math.ceil(2 * span);
+        for (const angle of [0, 0.14, 0.3, 0.5, 0.86]) {
+            const along = [Math.sin(Math.PI * angle), Math.cos(Math.PI * angle)];
+            const fp = footprint(rod(angle), line, H, W, dx);
+            const a = spreadAlong(fp, along), across = spreadAlong(fp, [along[1], -along[0]]);
+            const [gx, gy] = toGrid(rod(angle));
+            expect(a.sum).toBeCloseTo(1, 12);
+            expect(a.gx).toBeCloseTo(gx, 10);
+            expect(a.gy).toBeCloseTo(gy, 10);
+            const points2 = (span ** 2 / 12) * (1 - 1 / points ** 2);
+            expect(a.variance).toBeGreaterThanOrEqual(points2 - 1e-9);
+            expect(a.variance).toBeLessThanOrEqual(points2 + 0.25);
+            expect(across.variance).toBeLessThanOrEqual(0.25);
+        }
+    });
+
+    it('reads where it writes, so the grid loses exactly the uptake of what the cell senses', () => {
+        const fp = footprint(rod(0.3), line, H, W, dx);
+        const field = {
+            conc: Float64Array.from({ length: W * H }, (_, k) => 1 + Math.sin(k)),
+            sources: new Float64Array(W * H),
+            sinks: new Float64Array(W * H),
+        };
+        writeField(field, fp, 2, 3);
+        const lost = field.sinks.reduce((s, sink, k) => s + sink * field.conc[k], 0);
+        expect(lost).toBeCloseTo(3 * readField(field.conc, fp), 12);
+        expect(field.sources.reduce((a, b) => a + b, 0)).toBeCloseTo(2, 12);
+    });
+
+    it('lets a secreting cell sense less of itself than a single node does', () => {
+        const selfSignal = (COUPLING) => {
+            const ext = { S: { val: () => 0, eq: () => 1, diffusion: () => 40, uptake: () => 0, decay: () => 6.4 } };
+            const cells = [rod(0.3)];
+            signalling.setModel({ ...steps, COUPLING, DIFFUSION_STEADY_TOLERANCE: 0 }, { int: {}, ext }, grid, cells, { 1: 0 });
+            return signalling.updateSignallingCircuit(cells, H, W, dx, 5).bacteriaDataUpdated[0].extracellularConcentrations.S;
+        };
+        expect(selfSignal('line')).toBeLessThan(0.5 * selfSignal('node'));
+    });
+
+    it('refuses an unknown coupling and a cell width that is not positive', () => {
+        expect(couplingSettings({})).toEqual({ mode: 'line', cellWidth: 0.8 });
+        expect(() => couplingSettings({ COUPLING: 'caps' })).toThrow(/COUPLING/);
+        expect(() => couplingSettings({ CELL_WIDTH: 0 })).toThrow(/CELL_WIDTH/);
     });
 });
 

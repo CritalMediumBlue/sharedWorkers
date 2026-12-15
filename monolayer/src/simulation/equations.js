@@ -1,3 +1,5 @@
+import { COUPLINGS } from './coupling.js';
+
 const mulberry32 = (seed) => {
     let state = seed >>> 0;
     return () => {
@@ -23,7 +25,7 @@ export function createSeededMath(seed = randomSeed()) {
 }
 
 export const ENGINE_SETTINGS = ['TIME_SCALE_SECONDS', 'ODE_TIME_STEP', 'ADI_TIME_STEP', 'DOUBLING_TIME_MINUTES'];
-export const OPTIONAL_ENGINE_SETTINGS = ['DIFFUSION_STEADY_TOLERANCE'];
+export const OPTIONAL_ENGINE_SETTINGS = ['DIFFUSION_STEADY_TOLERANCE', 'COUPLING', 'CELL_WIDTH'];
 
 const isFunction = (f) => typeof f === 'function';
 
@@ -56,7 +58,11 @@ export function validateCircuit(vars, params) {
     validateSpecies(vars);
     const problems = [];
     for (const [name, value] of Object.entries(params)) {
-        if (!Number.isFinite(value)) problems.push(`params.${name} must be a finite number (got ${JSON.stringify(value)})`);
+        if (name === 'COUPLING') {
+            if (!COUPLINGS.includes(value)) problems.push(`params.COUPLING must be one of ${COUPLINGS.map((c) => `"${c}"`).join(', ')} (got ${JSON.stringify(value)})`);
+        } else if (!Number.isFinite(value)) {
+            problems.push(`params.${name} must be a finite number (got ${JSON.stringify(value)})`);
+        }
     }
     for (const name of ENGINE_SETTINGS) {
         if (!(params[name] > 0)) problems.push(`params.${name} must be a positive number (got ${params[name]})`);

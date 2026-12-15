@@ -7,7 +7,7 @@ A circuit is the only part of a simulation that is yours. It is a short JavaScri
 which molecules exist inside a cell and outside it, how fast each one changes, and how the
 extracellular ones move. The engine reads it as data: adding a circuit never means touching the
 engine, and nothing in the engine knows the name of any species or parameter you choose (with the
-four exceptions in [Engine settings](#engine-settings), which are written in capitals to stand out).
+exceptions in [Engine settings](#engine-settings), which are written in capitals to stand out).
 
 This chapter is the contract between your file and the engine, followed by the two example
 circuits that ship with the simulator. They are deliberately small: one shows a single signal
@@ -40,8 +40,8 @@ Every entry of `vars.int` is one intracellular species, with two functions:
 | `eq(v, p)` | four times per cell per reaction step (one call per Runge–Kutta stage) | the rate of change, $\mathrm{d}x/\mathrm{d}t$ |
 
 `eq` receives the current state `v` and the parameters `p`. `v.int.X.val` is the value of species
-`X` in *this* cell, and `v.ext.Y.val` is the concentration of extracellular species `Y` at this
-cell's grid node. The engine clips any value that would become negative to zero, at every stage
+`X` in *this* cell, and `v.ext.Y.val` is the concentration of extracellular species `Y` that this
+cell senses, averaged over the grid nodes it [covers](engine-coupling.qmd). The engine clips any value that would become negative to zero, at every stage
 of the step ([The RK4 step](engine-intracellular.qmd#the-rk4-step)).
 
 A species whose `eq` returns 0 never changes. That is how a circuit gives cells a fixed
@@ -68,8 +68,8 @@ unit of the trajectory files. The grid concentration $c$ is in molecules per µm
 
 Uptake is split between the engine and the circuit, and the two halves must agree.
 
-The **engine** removes signal from the grid: a cell at a node with concentration $c$ takes up
-$k\,c$ molecules per unit time, where $k$ is `uptake(p)`
+The **engine** removes signal from the grid: a cell that senses concentration $c$ takes up
+$k\,c$ molecules per unit time, where $k$ is `uptake(p)`, from the same nodes it senses
 ([Coupling a cell to the grid](engine-intracellular.qmd#coupling-a-cell-to-the-grid)).
 
 The **circuit** decides where those molecules go. The engine does not add them to any
@@ -85,8 +85,8 @@ contact simply has no gain term.
 
 ### Parameters
 
-`window.params` holds numbers and nothing else; the engine refuses a circuit with any other value
-([validation](engine-state.qmd#checking-a-circuit)). Every parameter gets a slider in the
+`window.params` holds numbers and nothing else, apart from the name of a coupling in `COUPLING`;
+the engine refuses a circuit with any other value ([validation](engine-state.qmd#checking-a-circuit)). Every parameter gets a slider in the
 browser, and every parameter can be overridden or swept by the batch runner. An equation should
 therefore read parameters from its argument `p`, never from `window.params`, so that a slider
 moved during a run takes effect at the next step. The one place to read `window.params` is `val`,
@@ -104,10 +104,18 @@ Four parameters are read by the engine itself. All four are required.
 | `DOUBLING_TIME_MINUTES` | the cells' doubling time, which sets the duration of a frame | 45 |
 
 The two step sizes are upper bounds: each frame is divided into the fewest whole steps no longer
-than these ([One frame](engine-signalling.qmd#one-frame)). A fifth, optional setting,
-`DIFFUSION_STEADY_TOLERANCE` (default $10^{-6}$; 0 switches the shortcut off), controls when a
-converged field stops being re-solved
-([Skipping the diffusion once it has converged](engine-signalling.qmd#skipping-the-diffusion-once-it-has-converged)).
+than these ([One frame](engine-signalling.qmd#one-frame)). Three more settings are optional:
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `DIFFUSION_STEADY_TOLERANCE` | when a converged field stops being re-solved ([Skipping the diffusion](engine-signalling.qmd#skipping-the-diffusion-once-it-has-converged)); 0 switches the shortcut off | $10^{-6}$ |
+| `COUPLING` | where a cell secretes, takes up and senses: `"line"`, along its long axis, or `"node"`, at the node nearest its centre ([Where a cell meets the grid](engine-coupling.qmd)) | `"line"` |
+| `CELL_WIDTH` | the width of the cells in the trajectory file, in µm; sets the length of the line | 0.8 |
+
+`COUPLING` is the one parameter that is a name rather than a number. A circuit rarely needs any
+of the three: they can be set for a run in the [batch configuration](batch.qmd#configuration-files)
+instead, which is the better place for `COUPLING` and `CELL_WIDTH`, since they belong to the
+trajectories and the grid rather than to the circuit.
 
 ### Growth and dilution
 

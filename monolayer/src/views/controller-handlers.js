@@ -1,4 +1,5 @@
 import { randomSeed } from '../simulation/equations.js';
+import { COUPLINGS } from '../simulation/coupling.js';
 import { processFileData } from '../simulation/dataProcessor.js';
 import { packTrajectories } from '../simulation/trajectories.js';
 import { EXAMPLES, DEMO_TRAJECTORIES, fetchText } from '../lib/examples.js';
@@ -221,10 +222,9 @@ export function wireControllerHandlers({ sendMessage, ui, state, cloneSimulation
         });
 
         Object.keys(local).forEach((paramName) => {
-            const binding = paramsFolder.addBinding(local, paramName, {
-                label: paramName,
-                step: 0.0000001,
-            });
+            const binding = paramsFolder.addBinding(local, paramName, paramName === 'COUPLING'
+                ? { label: paramName, options: Object.fromEntries(COUPLINGS.map((c) => [c, c])) }
+                : { label: paramName, step: 0.0000001 });
             binding.on('change', () => {
                 state.paramOverrides[paramName] = local[paramName];
                 sendMessage({ type: 'command:setParam', data: { paramName, value: local[paramName] } });

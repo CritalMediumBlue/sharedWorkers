@@ -10,6 +10,7 @@ import {
     extEquations,
     initialConcentrationForOrphan,
 } from './cytoplasmState.js';
+import { readField, writeField } from '../coupling.js';
 
 let nanEncountered = false;
 const reportFirstNaN = (value, makeContext) => {
@@ -19,22 +20,21 @@ const reportFirstNaN = (value, makeContext) => {
     }
 };
 
-function coupleToGrid(id, idx, concentrationsState, cellSinks, dx) {
+function coupleToGrid(id, cellFootprint, concentrationsState, cellSinks, dx) {
     const squareDx = dx * dx;
     for (let i = 0, n = extSpeciesNames.length; i < n; i++) {
         const name = extSpeciesNames[i];
         const field = concentrationsState[name];
         const secretion = extEquations[name](variables, parameters);
         reportFirstNaN(secretion, () => ({
-            stage: 'Secretion rate', species: name, secretion, cell: id, node: idx, parameters,
+            stage: 'Secretion rate', species: name, secretion, cell: id, nodes: Array.from(cellFootprint.nodes), parameters,
         }));
-        field.sources[idx] += secretion / squareDx;
-        field.sinks[idx] += cellSinks[name];
-        exteriorManager[name].set(id, field.conc[idx]);
+        writeField(field, cellFootprint, secretion / squareDx, cellSinks[name]);
+        exteriorManager[name].set(id, readField(field.conc, cellFootprint));
     }
 }
 
-function loadCellState(id, idx, concentrationsState) {
+function loadCellState(id, cellFootprint, concentrationsState) {
     for (let i = 0, n = intSpeciesNames.length; i < n; i++) {
         const name = intSpeciesNames[i];
         const manager = interiorManager[name];
@@ -56,9 +56,9 @@ function loadCellState(id, idx, concentrationsState) {
 
     for (let i = 0, n = extSpeciesNames.length; i < n; i++) {
         const name = extSpeciesNames[i];
-        const value = concentrationsState[name].conc[idx];
+        const value = readField(concentrationsState[name].conc, cellFootprint);
         reportFirstNaN(value, () => ({
-            stage: 'Extracellular value read from the grid', species: name, cell: id, node: idx, value,
+            stage: 'Extracellular value read from the grid', species: name, cell: id, nodes: Array.from(cellFootprint.nodes), value,
         }));
         exteriorManager[name].set(id, value);
         variables.ext[name].val = value;
@@ -127,17 +127,17 @@ function integrateRK4(id, h) {
     }
 }
 
-export const reactionHalfStepWithCoupling = (positionMap, h, concentrationsState, cellSinks, dx) => {
-    for (const [id, idx] of positionMap) {
-        loadCellState(id, idx, concentrationsState);
+export const reactionHalfStepWithCoupling = (footprints, h, concentrationsState, cellSinks, dx) => {
+    for (const [id, cellFootprint] of footprints) {
+        loadCellState(id, cellFootprint, concentrationsState);
         integrateRK4(id, h);
-        coupleToGrid(id, idx, concentrationsState, cellSinks, dx);
+        coupleToGrid(id, cellFootprint, concentrationsState, cellSinks, dx);
     }
 };
 
-export const reactionHalfStep = (positionMap, h, concentrationsState) => {
-    for (const [id, idx] of positionMap) {
-        loadCellState(id, idx, concentrationsState);
+export const reactionHalfStep = (footprints, h, concentrationsState) => {
+    for (const [id, cellFootprint] of footprints) {
+        loadCellState(id, cellFootprint, concentrationsState);
         integrateRK4(id, h);
     }
 };

@@ -18,6 +18,7 @@ export function processFileData(fileContent, fallbackTitle = 'Unknown Title', { 
             x: Math.round(cell.x * 10) / 10,
             angle: Math.round(cell.an * 50) / 50,
             longAxis: Math.round(cell.le),
+            length: cell.le,
         })));
     }
     if (!bacteriaLineage) throw new Error('The trajectory file has no "lineage" entry.');

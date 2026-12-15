@@ -13,7 +13,8 @@ the others miss.
 2. **Contract tests** check the one external dependency, the diffusion solver
    [`handy-diffusion`](https://www.npmjs.com/package/handy-diffusion), as a black box in the regime
    this engine uses it: strong sinks at single grid nodes, and the field read back at those same
-   nodes.
+   nodes. That is the harshest case, the `node` coupling's; the default `line` coupling spreads
+   each cell over a score of nodes.
 3. **Regression baselines** run the whole engine on real trajectories and compare every saved frame
    with a recorded run, by the SHA-256 of its exact bytes. They do not know what the right answer is;
    they know what the answer *was*, and they fail on any change at all. That is what makes
@@ -22,7 +23,7 @@ the others miss.
 
 ```bash
 npm test                      # unit and contract tests, ~15 s
-npm run baseline              # run the baseline set into baseline-output/, ~1 min
+npm run baseline              # run the baseline set into baseline-output/, ~4 min
 npm run baseline:check        # compare it with tests/baselines/demo.json
 ```
 
@@ -79,6 +80,8 @@ claims, and why the claim matters.
 
 <<unit-off-grid>>
 
+<<unit-footprints>>
+
 <<unit-doubling-time>>
 
 <<unit-examples>>
@@ -93,6 +96,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { setModel, parameters, intEquations, interiorManager, concentrationsState, orphanCount } from './intracellular/cytoplasmState.js';
 import { reactionHalfStep } from './intracellular/cytoplasmUpdater.js';
 import * as signalling from './signalling.js';
+import { couplingSettings, footprint, readField, writeField } from './coupling.js';
 import { createSeededMath, evaluateEquations, validateCircuit } from './equations.js';
 import { processFileData } from './dataProcessor.js';
 import { packTrajectories, frameCells, frameCount } from './trajectories.js';
@@ -109,7 +113,8 @@ $G$ that decays at a given rate, $\mathrm{d}G/\mathrm{d}t = -\text{rate}\cdot G$
 that does nothing but identify the model. `load` sets a model directly in the
 [model state](engine-state.qmd#setting-a-model), on a 4 × 3 grid, for tests that need no diffusion.
 
-Tests of the whole signalling step use a 20 × 12 grid of 0.5 µm (10 × 6 µm), `cell` places a cell,
+Tests of the whole signalling step use a 20 × 12 grid of 0.5 µm (10 × 6 µm), `cell` places a cell
+2 µm long,
 `total` is the number of molecules on a grid (concentration summed over nodes, times the area of
 a node), and `steps` are time steps for circuits that do not care about them.
 
@@ -130,7 +135,7 @@ const load = ({ params, vars }, cells = [{ id: 1 }]) =>
     setModel(params, vars, config, cells, Object.fromEntries(cells.map((c) => [c.id, 0])));
 
 const grid = { GRID: { WIDTH: 20, HEIGHT: 12, dx: 0.5 } };
-const cell = (id, x = 0, y = 0) => ({ id, x, y, angle: 0, longAxis: 2 });
+const cell = (id, x = 0, y = 0) => ({ id, x, y, angle: 0, longAxis: 2, length: 2 });
 const total = (field) => field.reduce((a, b) => a + b, 0) * 0.5 * 0.5;
 const steps = { ODE_TIME_STEP: 1, ADI_TIME_STEP: 0.2 };
 ```
@@ -195,8 +200,8 @@ describe('RK4 reaction step', () => {
     it('integrates exponential decay to RK4 accuracy', () => {
         const rate = 3, h = 0.1;
         load(makeModel(rate, 'decay'));
-        const positionMap = new Map([[1, 0]]);
-        for (let step = 0; step < 10; step++) reactionHalfStep(positionMap, h, concentrationsState);
+        const footprints = new Map([[1, { nodes: Int32Array.of(0), weights: Float64Array.of(1) }]]);
+        for (let step = 0; step < 10; step++) reactionHalfStep(footprints, h, concentrationsState);
         const z = -rate * h;
         const rk4 = (1 + z + z ** 2 / 2 + z ** 3 / 6 + z ** 4 / 24) ** 10;
         expect(interiorManager.G.get(1)).toBeCloseTo(rk4, 12);
@@ -357,8 +362,8 @@ Since the engine runs any circuit, the first thing it does with one is
 engine settings is refused with **every** missing setting named, not just the first, so one error
 message is enough to fix the file. An extracellular species without `diffusion` and `uptake` is
 refused with both named. A parameter that is not a number is refused, because every parameter gets
-a slider in the browser. And the check is applied whenever a circuit file is evaluated, so no path
-into the engine skips it.
+a slider in the browser, except `COUPLING`, which must name a known coupling. And the check is
+applied whenever a circuit file is evaluated, so no path into the engine skips it.
 
 ``` {.javascript #unit-validation}
 describe('circuit validation', () => {
@@ -382,6 +387,11 @@ describe('circuit validation', () => {
         expect(() => validateCircuit(vars, { ...settings, label: 'x' })).toThrow(/params\.label/);
     });
 
+    it('accepts COUPLING by name, and only a known one', () => {
+        expect(() => validateCircuit(vars, { ...settings, COUPLING: 'node' })).not.toThrow();
+        expect(() => validateCircuit(vars, { ...settings, COUPLING: 'caps' })).toThrow(/COUPLING must be one of "line", "node"/);
+    });
+
     it('is applied when a circuit file is evaluated', () => {
         expect(() => evaluateEquations('window.vars = { int: {}, ext: {} }; window.params = {};', Math))
             .toThrow(/DOUBLING_TIME_MINUTES/);
@@ -395,8 +405,8 @@ A five-frame file small enough to check by eye. Cell 1 divides into 2 and 3 afte
 divides into 4 after frame 4.
 
 The first frame's cell checks the [conversions](engine-trajectories.qmd#parsing-the-file): $y$ =
-170.26 − 170 rounds to 0.3, $x$ = 0.04 to 0, the angle 0.511 to 0.52 (the nearest 1/50), the length
-3.6 to 4. With a y offset of 0 the same cell is at 170.3.
+170.26 − 170 rounds to 0.3, $x$ = 0.04 to 0, the angle 0.511 to 0.52 (the nearest 1/50), the long
+axis 3.6 to 4, while `length` keeps 3.6. With a y offset of 0 the same cell is at 170.3.
 
 The [mean lifetime](engine-trajectories.qmd#the-mean-cell-lifetime) counts only cells that are born
 in the file and divide in it. That is cell 2 alone: cell 1 is a founder, and cells 3 and 4 never
@@ -415,7 +425,7 @@ describe('reading a trajectory file', () => {
 
     it('applies the y offset and the rounding conventions', () => {
         const { bacteriaTimeSeries } = processFileData(file, 't.json');
-        expect(bacteriaTimeSeries[0][0]).toEqual({ id: 1, x: 0, y: 0.3, angle: 0.52, longAxis: 4 });
+        expect(bacteriaTimeSeries[0][0]).toEqual({ id: 1, x: 0, y: 0.3, angle: 0.52, longAxis: 4, length: 3.6 });
         expect(processFileData(file, 't.json', { yOffset: 0 }).bacteriaTimeSeries[0][0].y).toBe(170.3);
     });
 
@@ -436,8 +446,8 @@ packed form survives `structuredClone`, which is how the browser sends it to a w
 describe('packed trajectories', () => {
     const processed = {
         bacteriaTimeSeries: [
-            [{ id: 1, x: 0.1, y: -2.3, angle: 0.5, longAxis: 3 }],
-            [{ id: 1, x: 0.2, y: -2.2, angle: 0.52, longAxis: 4 }, { id: 2, x: 5.5, y: 1.1, angle: -0.3, longAxis: 2 }],
+            [{ id: 1, x: 0.1, y: -2.3, angle: 0.5, longAxis: 3, length: 3.21 }],
+            [{ id: 1, x: 0.2, y: -2.2, angle: 0.52, longAxis: 4, length: 3.54 }, { id: 2, x: 5.5, y: 1.1, angle: -0.3, longAxis: 2, length: 1.87 }],
             [],
         ],
         bacteriaLineage: { 1: 0, 2: 1 },
@@ -531,12 +541,12 @@ describe('cells without a simulated parent', () => {
 ### A cell outside the grid is kept, counted and flagged
 
 The test grid is 10 µm wide, so a cell at $x = -40$ µm is far outside it. It must not be dropped:
-it is [coupled to the nearest edge node](engine-signalling.qmd#cells-outside-the-grid), carries
+it is [coupled at the edge of the grid](engine-signalling.qmd#cells-outside-the-grid), carries
 `offGrid: true` in the saved frame, and is counted. A cell on the grid carries no flag at all.
 
 ``` {.javascript #unit-off-grid}
 describe('cells outside the grid', () => {
-    it('are coupled to the nearest edge node, counted and flagged', () => {
+    it('are coupled at the edge of the grid, counted and flagged', () => {
         const cells = [cell(1), cell(2, -40, 0)];
         const vars = { int: { G: { val: () => 1, eq: () => 0 } }, ext: { S: quiet } };
         signalling.setModel(steps, vars, grid, cells, { 1: 0, 2: 0 });
@@ -544,6 +554,98 @@ describe('cells outside the grid', () => {
         expect(bacteriaDataUpdated.find((c) => c.id === 1).offGrid).toBeUndefined();
         expect(bacteriaDataUpdated.find((c) => c.id === 2).offGrid).toBe(true);
         expect(signalling.offGridCount()).toBe(1);
+    });
+});
+```
+
+### A cell's footprint is its length along its axis
+
+The [footprints](engine-coupling.qmd) decide where every cell reads and writes, so their geometry
+is tested on its own, on the 20 × 12 test grid, with a cell 2.6 µm long whose rounded `longAxis`
+(3) would give a visibly longer footprint.
+
+- The **node** footprint is the nearest node, with weight 1, as before footprints existed.
+- The **line** footprint has total weight 1 and its centre of mass at the cell's centre. Along the
+  cell's axis, $(\sin\pi a, \cos\pi a)$ in grid units, the weights spread like $n$ evenly spaced
+  points on a line of length $\ell = L + \pi w/4$: variance $\ell^2(1 - 1/n^2)/12$, plus at most
+  1/4 node² from the bilinear spreading, which is also all the spread there may be across the axis.
+  Five angles are tried; a mirrored or rotated axis, or the rounded length, fails the check.
+- Reading and writing use the same weights, so the molecules the grid loses through a cell's sink
+  are exactly its uptake constant times what it senses, and what it secretes arrives in full.
+- A secreting cell in a decaying field senses less of its own secretion through the line footprint
+  than through a single node: this is the effect the line coupling exists for
+  ([Why not a point](engine-coupling.qmd#why-not-a-point)). With a decay length of 2.5 µm, it
+  senses less than half as much.
+- An unknown coupling and a cell width that is not positive are refused, naming the setting.
+
+``` {.javascript #unit-footprints}
+describe('cell footprints', () => {
+    const [W, H, dx] = [20, 12, 0.5];
+    const node = { mode: 'node', cellWidth: 0.8 };
+    const line = { mode: 'line', cellWidth: 0.8 };
+    const toGrid = ({ x, y }) => [-x / dx + W / 2 - 1, y / dx + H / 2];
+    const spreadAlong = ({ nodes, weights }, [ux, uy]) => {
+        let sum = 0, gx = 0, gy = 0, variance = 0;
+        nodes.forEach((n, k) => { sum += weights[k]; gx += weights[k] * (n % W); gy += weights[k] * Math.floor(n / W); });
+        gx /= sum;
+        gy /= sum;
+        nodes.forEach((n, k) => { variance += weights[k] * (((n % W) - gx) * ux + (Math.floor(n / W) - gy) * uy) ** 2; });
+        return { sum, gx, gy, variance: variance / sum };
+    };
+    const rod = (angle) => ({ id: 1, x: 0.37, y: -0.81, angle, longAxis: 3, length: 2.6 });
+
+    it('of the node coupling is the nearest node, with weight 1', () => {
+        const [gx, gy] = toGrid(rod(0.3));
+        const { nodes, weights } = footprint(rod(0.3), node, H, W, dx);
+        expect([...nodes]).toEqual([Math.round(gy) * W + Math.round(gx)]);
+        expect([...weights]).toEqual([1]);
+    });
+
+    it('of the line coupling has unit weight, centred on the cell and spread along its axis', () => {
+        const span = (2.6 + (Math.PI / 4) * 0.8) / dx;
+        const points = Math.ceil(2 * span);
+        for (const angle of [0, 0.14, 0.3, 0.5, 0.86]) {
+            const along = [Math.sin(Math.PI * angle), Math.cos(Math.PI * angle)];
+            const fp = footprint(rod(angle), line, H, W, dx);
+            const a = spreadAlong(fp, along), across = spreadAlong(fp, [along[1], -along[0]]);
+            const [gx, gy] = toGrid(rod(angle));
+            expect(a.sum).toBeCloseTo(1, 12);
+            expect(a.gx).toBeCloseTo(gx, 10);
+            expect(a.gy).toBeCloseTo(gy, 10);
+            const points2 = (span ** 2 / 12) * (1 - 1 / points ** 2);
+            expect(a.variance).toBeGreaterThanOrEqual(points2 - 1e-9);
+            expect(a.variance).toBeLessThanOrEqual(points2 + 0.25);
+            expect(across.variance).toBeLessThanOrEqual(0.25);
+        }
+    });
+
+    it('reads where it writes, so the grid loses exactly the uptake of what the cell senses', () => {
+        const fp = footprint(rod(0.3), line, H, W, dx);
+        const field = {
+            conc: Float64Array.from({ length: W * H }, (_, k) => 1 + Math.sin(k)),
+            sources: new Float64Array(W * H),
+            sinks: new Float64Array(W * H),
+        };
+        writeField(field, fp, 2, 3);
+        const lost = field.sinks.reduce((s, sink, k) => s + sink * field.conc[k], 0);
+        expect(lost).toBeCloseTo(3 * readField(field.conc, fp), 12);
+        expect(field.sources.reduce((a, b) => a + b, 0)).toBeCloseTo(2, 12);
+    });
+
+    it('lets a secreting cell sense less of itself than a single node does', () => {
+        const selfSignal = (COUPLING) => {
+            const ext = { S: { val: () => 0, eq: () => 1, diffusion: () => 40, uptake: () => 0, decay: () => 6.4 } };
+            const cells = [rod(0.3)];
+            signalling.setModel({ ...steps, COUPLING, DIFFUSION_STEADY_TOLERANCE: 0 }, { int: {}, ext }, grid, cells, { 1: 0 });
+            return signalling.updateSignallingCircuit(cells, H, W, dx, 5).bacteriaDataUpdated[0].extracellularConcentrations.S;
+        };
+        expect(selfSignal('line')).toBeLessThan(0.5 * selfSignal('node'));
+    });
+
+    it('refuses an unknown coupling and a cell width that is not positive', () => {
+        expect(couplingSettings({})).toEqual({ mode: 'line', cellWidth: 0.8 });
+        expect(() => couplingSettings({ COUPLING: 'caps' })).toThrow(/COUPLING/);
+        expect(() => couplingSettings({ CELL_WIDTH: 0 })).toThrow(/CELL_WIDTH/);
     });
 });
 ```
@@ -952,13 +1054,17 @@ if (!existsSync(data)) {
 }
 ```
 
-The set is every frozen circuit, each at seeds 1 and 2. To add a case, copy a circuit into
-`tests/baselines/circuits/` and record the baselines again (see
+The set is every frozen circuit, each at seeds 1 and 2, and each with both
+[couplings](engine-coupling.qmd): `line` pins the default, and `node` pins the engine as it was
+before footprints existed. The `node` runs were recorded before the footprints were introduced, so
+they show, at every commit, that the node coupling still reproduces earlier results byte for byte.
+To add a case, copy a circuit into `tests/baselines/circuits/` and record the baselines again (see
 [below](#recording-the-baselines-again)).
 
 ``` {.javascript #baselines-runs}
 const RUNS = readdirSync(circuits).filter((f) => f.endsWith('.js')).sort()
     .map((file) => ({ name: path.basename(file, '.js'), circuit: path.join(circuits, file), seeds: [1, 2] }));
+const COUPLINGS = ['line', 'node'];
 ```
 
 `--only` restricts the set to named circuits. A name that matches nothing is an error listing the
@@ -974,7 +1080,7 @@ if (selected.length === 0) {
 ```
 
 Each circuit becomes an ordinary configuration for the [batch runner](batch.qmd): frames 1 to 39
-(the whole demo file), every fifth frame saved, both seeds in parallel. The configuration is written
+(the whole demo file), every fifth frame saved, both couplings swept, two runs in parallel. The configuration is written
 next to the output, so a run can be repeated by hand. The runner's progress goes to the terminal; its
 standard output is discarded.
 
@@ -988,6 +1094,7 @@ for (const run of selected) {
         outDir: path.join(out, run.name),
         frames: { start: 1, end: 40 },
         saveEvery: 5,
+        sweep: { COUPLING: COUPLINGS },
         seeds: run.seeds,
         maxParallel: run.seeds.length,
     }, null, 2));
@@ -1015,7 +1122,8 @@ const stats = (values) => {
 };
 ```
 
-The summary walks the output: one folder per circuit, one per seed, the frames in `frames/`. From
+The summary walks the output: one folder per circuit, one per coupling and seed, the frames in
+`frames/`. From
 each run's `run.json` it keeps what is compared besides the frames: seed, overrides, file names,
 frame range, save interval, frame duration, and the counts of off-grid observations and of cells
 without a simulated parent. The engine commit is kept for information only. Every intracellular

@@ -7,6 +7,7 @@ import { createSeededMath, evaluateEquations, OPTIONAL_ENGINE_SETTINGS } from '.
 import { CONFIG } from '../src/config.js';
 import { doublingTimeMinutes } from '../src/simulation/stateManager.js';
 import { offGridCount } from '../src/simulation/signalling.js';
+import { couplingSettings } from '../src/simulation/coupling.js';
 import { orphanCount } from '../src/simulation/intracellular/cytoplasmState.js';
 import { frameCells, frameCount as countFrames } from '../src/simulation/trajectories.js';
 
@@ -29,7 +30,7 @@ const startedAt = new Date();
 const writeRunInfo = (extra) => writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
     name: run.name, seed: run.seed, overrides: run.overrides, params, ...metadata,
     doublingTimeMinutes: doublingTime, minutesPerStep, grid, dataYOffset: yOffset,
-    startedAt: startedAt.toISOString(), ...extra,
+    coupling: couplingSettings(params), startedAt: startedAt.toISOString(), ...extra,
 }, null, 2));
 writeRunInfo({ status: 'running' });
 

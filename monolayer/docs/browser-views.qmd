@@ -1118,7 +1118,7 @@ function updateCapsuleGeometry(capsule, longAxis) {
 
 A plane of $W \times H$ vertices — one per grid node — whose height and colour follow the
 concentration at the node. It is rotated by π about the z axis, which undoes the engine's
-mirrored x axis ([cell to grid node](engine-signalling.qmd#from-a-cell-centroid-to-a-grid-node)) so
+mirrored x axis ([cell to grid node](engine-coupling.qmd#from-a-cell-centroid-to-a-grid-node)) so
 that the surface lies under the cells. The colour function maps a value onto three phase-shifted
 sines (red, green, blue), a cyclic rainbow; the colour-scale slider sets how fast it cycles.
 

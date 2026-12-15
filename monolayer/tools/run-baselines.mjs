@@ -22,6 +22,7 @@ if (!existsSync(data)) {
 
 const RUNS = readdirSync(circuits).filter((f) => f.endsWith('.js')).sort()
     .map((file) => ({ name: path.basename(file, '.js'), circuit: path.join(circuits, file), seeds: [1, 2] }));
+const COUPLINGS = ['line', 'node'];
 
 const only = arg('only', null);
 const selected = only ? RUNS.filter((r) => only.split(',').includes(r.name)) : RUNS;
@@ -39,6 +40,7 @@ for (const run of selected) {
         outDir: path.join(out, run.name),
         frames: { start: 1, end: 40 },
         saveEvery: 5,
+        sweep: { COUPLING: COUPLINGS },
         seeds: run.seeds,
         maxParallel: run.seeds.length,
     }, null, 2));

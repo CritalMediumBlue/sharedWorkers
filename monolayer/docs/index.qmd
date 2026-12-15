@@ -53,20 +53,22 @@ program, change the page.
 | Part | What it covers |
 |---|---|
 | [Writing a circuit](circuits.qmd) | the circuit file: what you write, what the engine expects, the two examples |
-| [The engine](engine-overview.qmd) | reading trajectories, the model state, one signalling step, the reactions inside a cell |
+| [The engine](engine-overview.qmd) | reading trajectories, the model state, one signalling step, where a cell meets the grid, the reactions inside a cell |
 | [Running simulations](batch.qmd) | the headless batch runner, and the browser interface with its worker, controller and views |
 | [Checking the code](tests.qmd) | unit tests, contract tests of the diffusion solver, regression baselines, and how the site is built |
 
 If you only want to *use* the simulator, read [Writing a circuit](circuits.qmd) and
 [The batch runner](batch.qmd). If you want to change it, read [Engine overview](engine-overview.qmd)
-next: the engine is about a thousand lines, and every one of them is on the following five pages.
+next: the engine is about a thousand lines, and every one of them is on the following six pages.
 
 ## What the engine assumes
 
 A short list, because each item is a modelling decision you inherit:
 
-- **Cells are points.** Each cell exchanges molecules with the single grid node nearest its centre
-  ([The signalling step](engine-signalling.qmd#from-a-cell-centroid-to-a-grid-node)).
+- **Cells are lines.** Each cell secretes, takes up and senses along its long axis, spread over
+  the grid nodes the axis crosses, with the same weights for all three. The earlier coupling, a
+  cell as a point at the single node nearest its centre, is still available as `COUPLING: "node"`
+  ([Where a cell meets the grid](engine-coupling.qmd)).
 - **Division copies.** A daughter cell starts with its mother's concentrations; dilution by growth
   is whatever the circuit's equations say ([Reactions inside a cell](engine-intracellular.qmd)).
 - **Time comes from division.** A trajectory frame has no duration of its own. The engine gives it

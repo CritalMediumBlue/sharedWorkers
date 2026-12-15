@@ -13,6 +13,7 @@ import {
     parameters,
 } from './intracellular/cytoplasmState.js';
 import { reactionHalfStepWithCoupling, reactionHalfStep } from './intracellular/cytoplasmUpdater.js';
+import { couplingSettings, footprint } from './coupling.js';
 
 export const setModel = (...args) => { resetDiffusionSteadyState(); resetOffGridCount(); return setModelState(...args); };
 export const setParameter = (...args) => { resetDiffusionSteadyState(); return setParameterState(...args); };
@@ -66,30 +67,23 @@ function resetOffGridCount() {
     warnedOffGrid = false;
 }
 
-function gridNode(x, y, HEIGHT, WIDTH, dx) {
-    const nodeX = Math.round(-x / dx + WIDTH / 2 - 1);
-    const nodeY = Math.round(y / dx + HEIGHT / 2);
-    const clampedX = Math.min(Math.max(nodeX, 0), WIDTH - 1);
-    const clampedY = Math.min(Math.max(nodeY, 0), HEIGHT - 1);
-    return { idx: clampedY * WIDTH + clampedX, offGrid: clampedX !== nodeX || clampedY !== nodeY };
-}
+const footprints = new Map();
 
-const positionMap = new Map();
-
-function createPositionMap(currentBacteria, HEIGHT, WIDTH, dx) {
-    positionMap.clear();
+function createFootprints(currentBacteria, HEIGHT, WIDTH, dx) {
+    const settings = couplingSettings(parameters);
+    footprints.clear();
     offGridCells.clear();
-    for (const { x, y, id } of currentBacteria) {
-        const { idx, offGrid } = gridNode(x, y, HEIGHT, WIDTH, dx);
-        positionMap.set(id, idx);
-        if (offGrid) offGridCells.add(id);
+    for (const cell of currentBacteria) {
+        const cellFootprint = footprint(cell, settings, HEIGHT, WIDTH, dx);
+        footprints.set(cell.id, cellFootprint);
+        if (cellFootprint.offGrid) offGridCells.add(cell.id);
     }
     if (offGridCells.size) {
         offGridTotal += offGridCells.size;
         if (!warnedOffGrid) {
             warnedOffGrid = true;
             console.warn(`${offGridCells.size} cell(s) lie outside the ${WIDTH} × ${HEIGHT} grid; `
-                + 'they are coupled to the nearest edge node and flagged as offGrid in the output.');
+                + 'they are coupled at the edge of the grid and flagged as offGrid in the output.');
         }
     }
 }
@@ -166,13 +160,13 @@ export const updateSignallingCircuit = (currentBacteria, HEIGHT, WIDTH, dx, fram
     const grid = { WIDTH, HEIGHT, dx, deltaT: h / adiSteps };
     const tolerance = parameters.DIFFUSION_STEADY_TOLERANCE ?? DEFAULT_STEADY_TOLERANCE;
 
-    createPositionMap(currentBacteria, HEIGHT, WIDTH, dx);
+    createFootprints(currentBacteria, HEIGHT, WIDTH, dx);
 
     for (let i = 0; i < odeSteps; i++) {
         const cellSinks = prepareGrid(dx);
-        reactionHalfStepWithCoupling(positionMap, h / 2, concentrationsState, cellSinks, dx);
+        reactionHalfStepWithCoupling(footprints, h / 2, concentrationsState, cellSinks, dx);
         for (const name of extSpeciesNames) diffuseSpecies(name, grid, adiSteps, tolerance);
-        reactionHalfStep(positionMap, h / 2, concentrationsState);
+        reactionHalfStep(footprints, h / 2, concentrationsState);
     }
 
     return {

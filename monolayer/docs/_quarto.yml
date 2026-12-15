@@ -38,6 +38,7 @@ website:
           - engine-trajectories.qmd
           - engine-state.qmd
           - engine-signalling.qmd
+          - engine-coupling.qmd
           - engine-intracellular.qmd
       - section: "Running simulations"
         contents:

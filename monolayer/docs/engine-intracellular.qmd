@@ -7,7 +7,8 @@ This chapter is the other half of the signalling step: what happens inside each 
 reaction half step, and how a cell exchanges molecules with the grids.
 
 Three things happen per cell, in this order. It **loads its state**: inherited from its mother if
-it has just been born, otherwise its own, plus the extracellular concentrations read at its node.
+it has just been born, otherwise its own, plus the extracellular concentrations it senses over its
+[footprint](engine-coupling.qmd).
 It **integrates** its circuit's equations over the half step. And, in the first half step only, it
 **couples to the grids**, writing its secretion and its uptake.
 
@@ -38,7 +39,8 @@ calls these functions is [the signalling step](engine-signalling.qmd).
 
 Everything is module-level state owned by `cytoplasmState.js`: the species names, the per-species
 `Map`s from cell id to concentration, the lineage, the parameters, the equation tables, and the
-`variables` object the equations read.
+`variables` object the equations read. Reading and writing a field through a cell's footprint
+comes from [`coupling.js`](engine-coupling.qmd#reading-and-writing-through-a-footprint).
 
 ``` {.javascript #intra-imports}
 import {
@@ -53,6 +55,7 @@ import {
     extEquations,
     initialConcentrationForOrphan,
 } from './cytoplasmState.js';
+import { readField, writeField } from '../coupling.js';
 ```
 
 ## Catching the first non-finite value
@@ -80,32 +83,35 @@ This is where a cell meets the fields, and it is the place to look first when ch
 
 For every extracellular species, the cell's secretion rate comes from the circuit (`eq` of the
 extracellular species, in molecules per unit time). The solver works with concentrations, so it
-is divided by the area of a grid node, $\Delta x^2$, and added to the node's **source**. The cell's
-**sink**, $k/\Delta x^2$ for an uptake constant $k$, was computed once per species for this step by
-[the signalling step](engine-signalling.qmd#preparing-the-grids-for-a-reaction-step) and is added
-to the node's sink. Several cells on one node add up.
+is divided by the area of a grid node, $\Delta x^2$, and added to the **sources** of the cell's
+footprint, each node receiving its weight's share. The cell's **sink**, $k/\Delta x^2$ for an
+uptake constant $k$, was computed once per species for this step by
+[the signalling step](engine-signalling.qmd#preparing-the-grids-for-a-reaction-step) and is shared
+among the same nodes in the same way. Several cells on one node add up.
 
 What the grid loses through that sink, the cell gains only if its circuit says so: the receiving
 species' equation must carry the matching term
 ([the mass-balance rule](circuits.qmd#the-one-rule-that-keeps-mass-balanced)).
 
-The cell's view of each extracellular concentration is taken at the same node it writes to, so a
-cell partly reads back its own depression of the field, and a secreting cell partly reads back its
-own secretion. That self-interaction is real: it is what lets a producer sense itself.
+The cell's view of each extracellular concentration is taken over the same footprint it writes to,
+with the same weights, so the molecules the grid loses to the cell are exactly $k$ times what the
+cell senses. A cell therefore partly reads back its own depression of the field, and a secreting
+cell partly reads back its own secretion. That self-interaction is real: it is what lets a producer
+sense itself. How strong it is depends on how far the footprint spreads the cell, which is why the
+[line footprint](engine-coupling.qmd#why-not-a-point) is the default.
 
 ``` {.javascript #intra-coupling}
-function coupleToGrid(id, idx, concentrationsState, cellSinks, dx) {
+function coupleToGrid(id, cellFootprint, concentrationsState, cellSinks, dx) {
     const squareDx = dx * dx;
     for (let i = 0, n = extSpeciesNames.length; i < n; i++) {
         const name = extSpeciesNames[i];
         const field = concentrationsState[name];
         const secretion = extEquations[name](variables, parameters);
         reportFirstNaN(secretion, () => ({
-            stage: 'Secretion rate', species: name, secretion, cell: id, node: idx, parameters,
+            stage: 'Secretion rate', species: name, secretion, cell: id, nodes: Array.from(cellFootprint.nodes), parameters,
         }));
-        field.sources[idx] += secretion / squareDx;
-        field.sinks[idx] += cellSinks[name];
-        exteriorManager[name].set(id, field.conc[idx]);
+        writeField(field, cellFootprint, secretion / squareDx, cellSinks[name]);
+        exteriorManager[name].set(id, readField(field.conc, cellFootprint));
     }
 }
 ```
@@ -118,11 +124,11 @@ simulated, the cell starts from the circuit's initial values instead of inheriti
 (NaN) state, and is [counted](engine-state.qmd#cells-without-a-simulated-parent).
 
 The values are then put into `variables`, where the equations read them. The second loop reads every
-extracellular concentration at the cell's node and checks it. This replaces a scan of the whole grid
+extracellular concentration over the cell's footprint and checks it. This replaces a scan of the whole grid
 for non-finite values, because a bad grid value can only affect the run through a cell that reads it.
 
 ``` {.javascript #intra-load}
-function loadCellState(id, idx, concentrationsState) {
+function loadCellState(id, cellFootprint, concentrationsState) {
     for (let i = 0, n = intSpeciesNames.length; i < n; i++) {
         const name = intSpeciesNames[i];
         const manager = interiorManager[name];
@@ -144,9 +150,9 @@ function loadCellState(id, idx, concentrationsState) {
 
     for (let i = 0, n = extSpeciesNames.length; i < n; i++) {
         const name = extSpeciesNames[i];
-        const value = concentrationsState[name].conc[idx];
+        const value = readField(concentrationsState[name].conc, cellFootprint);
         reportFirstNaN(value, () => ({
-            stage: 'Extracellular value read from the grid', species: name, cell: id, node: idx, value,
+            stage: 'Extracellular value read from the grid', species: name, cell: id, nodes: Array.from(cellFootprint.nodes), value,
         }));
         exteriorManager[name].set(id, value);
         variables.ext[name].val = value;
@@ -262,17 +268,17 @@ step, which is what makes the split symmetric.
 cell only reads them back and reacts for the second half of the step.
 
 ``` {.javascript #intra-half-steps}
-export const reactionHalfStepWithCoupling = (positionMap, h, concentrationsState, cellSinks, dx) => {
-    for (const [id, idx] of positionMap) {
-        loadCellState(id, idx, concentrationsState);
+export const reactionHalfStepWithCoupling = (footprints, h, concentrationsState, cellSinks, dx) => {
+    for (const [id, cellFootprint] of footprints) {
+        loadCellState(id, cellFootprint, concentrationsState);
         integrateRK4(id, h);
-        coupleToGrid(id, idx, concentrationsState, cellSinks, dx);
+        coupleToGrid(id, cellFootprint, concentrationsState, cellSinks, dx);
     }
 };
 
-export const reactionHalfStep = (positionMap, h, concentrationsState) => {
-    for (const [id, idx] of positionMap) {
-        loadCellState(id, idx, concentrationsState);
+export const reactionHalfStep = (footprints, h, concentrationsState) => {
+    for (const [id, cellFootprint] of footprints) {
+        loadCellState(id, cellFootprint, concentrationsState);
         integrateRK4(id, h);
     }
 };

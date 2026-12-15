@@ -1,0 +1,245 @@
+---
+title: "Where a cell meets the grid"
+subtitle: "`src/simulation/coupling.js`"
+---
+
+A cell exchanges molecules with the diffusion grid in three ways: it secretes onto the grid, it
+takes molecules up from it, and it senses the concentration there. This chapter decides *where* on
+the grid those three things happen. Each cell gets a **footprint**: a few grid nodes, each with a
+weight, the weights summing to 1. The cell writes its secretion and its uptake onto those nodes in
+proportion to the weights, and what it senses is the weighted average of the field over the same
+nodes.
+
+Two footprints are available, chosen with the [engine setting](circuits.qmd#engine-settings)
+`COUPLING`:
+
+| `COUPLING` | Footprint | Use |
+|---|---|---|
+| `"line"` (default) | the cell's long axis, spread over the nodes it crosses | every new run |
+| `"node"` | the single node nearest the cell's centre, with weight 1 | reproducing runs made before the line coupling existed, bit for bit |
+
+The footprint is computed once per frame (the cells do not move within a frame) by
+[the signalling step](engine-signalling.qmd#the-cells-of-this-frame), and used in every reaction
+step by [the reactions inside a cell](engine-intracellular.qmd#coupling-a-cell-to-the-grid).
+
+``` {.javascript file=src/simulation/coupling.js}
+<<coupling-settings>>
+
+<<coupling-nearest-node>>
+
+<<coupling-spread>>
+
+<<coupling-footprint>>
+
+<<coupling-read-write>>
+```
+
+## Why not a point
+
+A cell is about 0.8 µm wide and 2–6 µm long; a grid node covers 0.5 × 0.5 µm. Coupled to a single
+node, a cell is a point sink and a point source, and both are strongest exactly where it reads the
+field:
+
+- a cell that takes signal up depresses the field at its own node, so it **reads less** than the
+  field around it;
+- a cell that secretes raises the field at its own node, so it **reads more of its own signal**
+  than a cell of its real size would.
+
+Both errors depend on the grid spacing, because a point sink on a finer grid digs a deeper hole.
+
+They were measured in a test: 0.8 µm-wide cells from Rapier-for-bacteria, a random half of them
+secreting a signal that every cell takes up, with a decay length of 2.5 µm (four seeds, frames
+260–1200 of a 100 × 60 µm chamber). Write $\sigma$ for the signal a cell senses, as a fraction of
+the signal in a lawn of secreting cells, and $f_p$ for the fraction of secreting cells around it
+(weighted with the same decay length). Ideally $\sigma = f_p$. With the node coupling,
+$\sigma$ grows with $f_p$ with a slope $\hat r$ of only 0.80, and a secreting cell senses
+$\sigma_0$ = 0.20 from itself. A grid-free calculation from the same cell positions, in which each
+cell is a smooth disc of the cell density, gives $\hat r$ = 0.90 and $\sigma_0$ = 0.11. Halving the
+grid spacing moves the node coupling's values by 0.035 each, so they are a property of the grid,
+not of the cells.
+
+## The line footprint
+
+The line coupling puts the cell back to its real extent along its long axis, the dimension that
+matters at 0.5 µm. The footprint is a line through the cell's centre along its axis, of length
+
+$$\ell = L + \frac{\pi}{4}\,w,$$
+
+where $L$ is the distance between the centres of the two end caps (`le` in the trajectory file) and
+$w$ is the cell width. $\ell w$ is the area of the capsule, $Lw + \pi w^2/4$, so $\ell$ is the length
+of a rectangle of the cell's width and the cell's area. The line is sampled at points $\Delta x/2$
+apart, and each point spreads an equal share of the weight onto the four nodes around it,
+bilinearly. A cell 3 µm long on the default grid touches about twenty nodes.
+
+What this changes, in the same test:
+
+| | node | line | grid-free |
+|---|---|---|---|
+| slope $\hat r$ of the signal against $f_p$ | 0.80 | 0.92 | 0.90 |
+| self-signal $\sigma_0$ | 0.20 | 0.08 | 0.11 |
+| change of $\hat r$ when $\Delta x$ is halved | −0.035 | −0.007 | — |
+| change of a cell's signal when $\Delta x$ is halved (RMS) | 0.015 | 0.002 | — |
+| run time | 1 | 1.02 | — |
+
+Two properties hold by construction. A cell **reads where it writes**, with the same weights, so
+the molecules it removes from the grid are exactly its uptake constant times the concentration it
+senses; the [mass-balance rule](circuits.qmd#the-one-rule-that-keeps-mass-balanced) of the circuit
+then holds cell by cell. And the footprint's **centre of mass is the cell's centre** (as long as
+the cell is inside the grid), so a cell is neither moved nor rotated.
+
+The footprint covers the cell's length, not its width: across the cell the field varies over the
+decay length, a few micrometres, and a width of 0.8 µm spread over two nodes changes nothing that
+the line does not already capture. A footprint filling the whole capsule was tested and gave the
+same $\hat r$ and $\sigma_0$ to within 0.01.
+
+The remaining gap between the line coupling and the grid-free values is smaller than the
+difference between either and the ideal $\sigma = f_p$: a field around a cell does not decay
+exactly like the exponential weight that defines $f_p$, so $\hat r < 1$ and $\sigma_0 > 0$ are
+properties of the cells, not errors of the engine.
+
+## The settings
+
+`COUPLING` is the one engine setting that is not a number. `CELL_WIDTH` is the width $w$ of the
+cells in the trajectory file, in micrometres; the default, 0.8 µm, is the width
+[Rapier-for-bacteria](https://github.com/CritalMediumBlue/Rapier-for-bacteria) gives its cells
+(end-cap radius 0.4 µm). Both are optional and both are read at every frame, so a run's coupling
+can be changed from a circuit's parameters, a batch configuration or a slider.
+
+``` {.javascript #coupling-settings}
+export const COUPLINGS = ['line', 'node'];
+
+export function couplingSettings(parameters) {
+    const mode = parameters.COUPLING ?? 'line';
+    if (!COUPLINGS.includes(mode)) {
+        throw new Error(`params.COUPLING must be one of ${COUPLINGS.map((c) => `"${c}"`).join(', ')} (got ${JSON.stringify(mode)}).`);
+    }
+    const cellWidth = parameters.CELL_WIDTH ?? 0.8;
+    if (!(Number.isFinite(cellWidth) && cellWidth > 0)) {
+        throw new Error(`params.CELL_WIDTH must be a positive number of micrometres (got ${cellWidth}).`);
+    }
+    return { mode, cellWidth };
+}
+```
+
+## From a cell centre to a grid node {#from-a-cell-centroid-to-a-grid-node}
+
+A position in micrometres becomes a position in grid units, $(g_x, g_y)$, such that node $(i, j)$
+sits at $g_x = i$, $g_y = j$. The node nearest the cell's centre is found by rounding and clamping
+to the grid; a cell is off the grid exactly when clamping changed its node. The node is returned as
+the index `j · WIDTH + i` of the row-major arrays the solver uses. This nearest node is the whole
+footprint of the node coupling, and for both couplings it decides whether a cell is
+[off the grid](engine-signalling.qmd#cells-outside-the-grid).
+
+Two conventions are buried in this arithmetic. The x axis is **mirrored** (`-x`), so the grid is the
+mirror image of the trajectory file; that matters only when a grid is compared with a picture of
+the trajectories. And there is a one-node offset in x: with the default grid, node 0 covers
+$49.25 < x \le 49.75$ µm and node 199 covers $-50.25 < x \le -49.75$ µm, so the grid spans
+$(-50.25, 49.75]$ rather than $[-50, 50]$. In the default chamber, whose walls are at ±50 µm, a
+cell's centre stays at least its radius from a wall, so no cell reaches the uncovered quarter
+micrometre; a chamber that fills its grid exactly would need the offset removed. The y offset of the
+trajectory file is applied earlier, when the file is [parsed](engine-trajectories.qmd#parsing-the-file).
+
+``` {.javascript #coupling-nearest-node}
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+
+function nearestNode(gx, gy, HEIGHT, WIDTH) {
+    const nodeX = Math.round(gx);
+    const nodeY = Math.round(gy);
+    const clampedX = clamp(nodeX, 0, WIDTH - 1);
+    const clampedY = clamp(nodeY, 0, HEIGHT - 1);
+    return { idx: clampedY * WIDTH + clampedX, offGrid: clampedX !== nodeX || clampedY !== nodeY };
+}
+```
+
+## Spreading a weight onto four nodes
+
+A point between nodes shares its weight $w$ among the four nodes around it in proportion to its
+distance from each, so that the shares sum to $w$ and their centre of mass is the point. A point
+beyond the grid is moved onto its edge first, like the centre of an off-grid cell. `weights` maps a
+node index to the weight collected so far, so the points of one line that share a node add up
+there.
+
+``` {.javascript #coupling-spread}
+function spread(weights, gx, gy, HEIGHT, WIDTH, w) {
+    const x = clamp(gx, 0, WIDTH - 1);
+    const y = clamp(gy, 0, HEIGHT - 1);
+    const i = Math.min(Math.floor(x), WIDTH - 2);
+    const j = Math.min(Math.floor(y), HEIGHT - 2);
+    const fx = x - i, fy = y - j;
+    const add = (idx, share) => { if (share > 0) weights.set(idx, (weights.get(idx) ?? 0) + share); };
+    add(j * WIDTH + i, w * (1 - fx) * (1 - fy));
+    add(j * WIDTH + i + 1, w * fx * (1 - fy));
+    add((j + 1) * WIDTH + i, w * (1 - fx) * fy);
+    add((j + 1) * WIDTH + i + 1, w * fx * fy);
+}
+```
+
+## The footprint of a cell
+
+The cell's axis has the direction $(-\sin\pi a, \cos\pi a)$ in the trajectory file, where $a$ is
+the cell's `angle` in units of π: this is how Rapier orients a capsule, and how the
+[browser](browser-views.qmd) draws one. The mirrored x axis of the grid turns it into
+$(\sin\pi a, \cos\pi a)$ in grid units. The line has $n = \lceil \ell / (\Delta x/2) \rceil$ sample
+points, one at the centre of each of $n$ equal pieces of the line, and each carries weight $1/n$.
+
+The length is the unrounded `length` of the cell, which the [parser](engine-trajectories.qmd#parsing-the-file)
+keeps beside the rounded `longAxis`; a cell given without one (as in some unit tests) falls back
+on `longAxis`.
+
+The footprint is returned as two typed arrays, `nodes` and `weights`, which is what the reading and
+writing below loop over, together with the off-grid flag of the cell's centre.
+
+``` {.javascript #coupling-footprint}
+function lineWeights(cell, gx, gy, cellWidth, HEIGHT, WIDTH, dx) {
+    const span = (cell.length ?? cell.longAxis) + (Math.PI / 4) * cellWidth;
+    const points = Math.ceil(span / (dx / 2));
+    const ax = Math.sin(Math.PI * cell.angle) / dx;
+    const ay = Math.cos(Math.PI * cell.angle) / dx;
+    const weights = new Map();
+    for (let k = 0; k < points; k++) {
+        const s = ((k + 0.5) / points - 0.5) * span;
+        spread(weights, gx + s * ax, gy + s * ay, HEIGHT, WIDTH, 1 / points);
+    }
+    return weights;
+}
+
+export function footprint(cell, { mode, cellWidth }, HEIGHT, WIDTH, dx) {
+    const gx = -cell.x / dx + WIDTH / 2 - 1;
+    const gy = cell.y / dx + HEIGHT / 2;
+    const centre = nearestNode(gx, gy, HEIGHT, WIDTH);
+    const weights = mode === 'node'
+        ? new Map([[centre.idx, 1]])
+        : lineWeights(cell, gx, gy, cellWidth, HEIGHT, WIDTH, dx);
+    return {
+        nodes: Int32Array.from(weights.keys()),
+        weights: Float64Array.from(weights.values()),
+        offGrid: centre.offGrid,
+    };
+}
+```
+
+## Reading and writing through a footprint
+
+`readField` is what a cell senses: the weighted average of a field over its footprint.
+`writeField` adds a source and a sink, given per unit area of one node, to the footprint's nodes in
+proportion to their weights.
+
+With the node coupling the footprint is one node of weight 1, and these loops do exactly what the
+engine did before footprints existed: $0 + 1 \cdot c$ is $c$ and $1 \cdot s$ is $s$ in floating
+point, so the output is identical to the last bit, which the
+[regression baselines](tests.qmd#regression-baselines) check.
+
+``` {.javascript #coupling-read-write}
+export function readField(conc, { nodes, weights }) {
+    let value = 0;
+    for (let k = 0; k < nodes.length; k++) value += weights[k] * conc[nodes[k]];
+    return value;
+}
+
+export function writeField(field, { nodes, weights }, source, sink) {
+    for (let k = 0; k < nodes.length; k++) {
+        field.sources[nodes[k]] += weights[k] * source;
+        field.sinks[nodes[k]] += weights[k] * sink;
+    }
+}
+```

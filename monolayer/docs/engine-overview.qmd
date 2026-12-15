@@ -21,7 +21,9 @@ flowchart TB
   EQ --> SM[simulationManager.js<br/>create, step]
   TR -->|one frame per step| SM
   SM --> SG[signalling.js<br/>Strang split, diffusion]
+  SG --> CP[coupling.js<br/>footprint of each cell]
   SG --> CU[cytoplasmUpdater.js<br/>RK4 per cell, grid coupling]
+  CU --> CP
   SG --> HD[(handy-diffusion<br/>ADI solver)]
   CU --> CS[cytoplasmState.js<br/>model state]
   SG --> CS
@@ -38,6 +40,7 @@ its concentrations. Everything between those two calls is on the following pages
 | `dataProcessor.js`, `trajectories.js` | [Reading the cell trajectories](engine-trajectories.qmd) |
 | `equations.js`, `intracellular/cytoplasmState.js`, `stateManager.js` | [Model state](engine-state.qmd) |
 | `signalling.js` | [The signalling step](engine-signalling.qmd) |
+| `coupling.js` | [Where a cell meets the grid](engine-coupling.qmd) |
 | `intracellular/cytoplasmUpdater.js` | [Reactions inside a cell](engine-intracellular.qmd) |
 
 All model state lives at module level. A JavaScript module is evaluated once per thread, so each

@@ -449,6 +449,7 @@ the dashboards' addresses are made.
 
 ``` {.javascript #handlers-imports}
 import { randomSeed } from '../simulation/equations.js';
+import { COUPLINGS } from '../simulation/coupling.js';
 import { processFileData } from '../simulation/dataProcessor.js';
 import { packTrajectories } from '../simulation/trajectories.js';
 import { EXAMPLES, DEMO_TRAJECTORIES, fetchText } from '../lib/examples.js';
@@ -800,7 +801,8 @@ file is being loaded, which file is loaded, or that nothing is.
 ### Parameters
 
 One slider per parameter of the circuit — every entry of `params`, engine settings such as
-`ODE_TIME_STEP` included; each is a number. Parameter changes — from the sliders, or copied by a
+`ODE_TIME_STEP` included; each is a number. The exception is `COUPLING`, if the circuit sets it,
+which gets a list of the [couplings](engine-coupling.qmd) instead. Parameter changes — from the sliders, or copied by a
 clone — take precedence over the file and are sent to the worker first. Rebuilding the sliders
 removes the previous ones; the list of children is copied before removing, because removing
 while iterating over the live list would skip every other slider.
@@ -818,10 +820,9 @@ while iterating over the live list would skip every other slider.
         });
 
         Object.keys(local).forEach((paramName) => {
-            const binding = paramsFolder.addBinding(local, paramName, {
-                label: paramName,
-                step: 0.0000001,
-            });
+            const binding = paramsFolder.addBinding(local, paramName, paramName === 'COUPLING'
+                ? { label: paramName, options: Object.fromEntries(COUPLINGS.map((c) => [c, c])) }
+                : { label: paramName, step: 0.0000001 });
             binding.on('change', () => {
                 state.paramOverrides[paramName] = local[paramName];
                 sendMessage({ type: 'command:setParam', data: { paramName, value: local[paramName] } });
